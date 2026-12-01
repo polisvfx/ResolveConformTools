@@ -20,7 +20,7 @@
 #
 """
 Copy Clip to Nuke (Quick)
-Version: 1.1
+Version: 1.2
 
 Skips the settings dialog when settings have already been configured
 for the current project. Shows the full UI only on first use.
@@ -41,12 +41,7 @@ _MAIN_FILENAME = "Copy Clip to Nuke.py"
 
 
 def _find_main_script() -> str:
-    """Locate the companion 'Copy Clip to Nuke.py' script.
-
-    DaVinci Resolve's embedded Python doesn't always define __file__ when
-    running scripts from the Workspace > Scripts menu, so fall back to the
-    standard Resolve script directories.
-    """
+    """Locate the companion 'Copy Clip to Nuke.py' script."""
     # 1. Try __file__ (works when run directly outside Resolve)
     try:
         here = os.path.dirname(os.path.realpath(__file__))
@@ -56,7 +51,30 @@ def _find_main_script() -> str:
     except NameError:
         pass
 
-    # 2. Search standard Resolve script directories
+    # 2. Probe Fusion's mapped Scripts: paths (handles custom folder names)
+    fu_obj = globals().get("fu")
+    if fu_obj is not None:
+        try:
+            mapped = fu_obj.MapPath("Scripts:")
+            if mapped:
+                for base in str(mapped).split(";"):
+                    base = base.strip()
+                    if not base:
+                        continue
+                    for sub in ("Utility", os.path.join("Utility", "ResolveConformTools"), ""):
+                        folder = os.path.join(base, sub) if sub else base
+                        candidate = os.path.join(folder, _MAIN_FILENAME)
+                        if os.path.isfile(candidate):
+                            return candidate
+                        if sub == "Utility" and os.path.isdir(folder):
+                            for entry in os.listdir(folder):
+                                nested = os.path.join(folder, entry, _MAIN_FILENAME)
+                                if os.path.isfile(nested):
+                                    return nested
+        except Exception:
+            pass
+
+    # 3. Search standard Resolve script directories
     rel = os.path.join("Fusion", "Scripts", "Utility",
                        "ResolveConformTools", _MAIN_FILENAME)
     search_roots: list[str] = []
@@ -76,6 +94,7 @@ def _find_main_script() -> str:
     else:
         search_roots.append("/opt/resolve")
         search_roots.append(os.path.expanduser("~/.local/share/DaVinciResolve"))
+        search_roots.append(os.path.expanduser("~/.local/share/DaVinci Resolve"))
 
     for root in search_roots:
         candidate = os.path.join(root, rel)
@@ -90,7 +109,6 @@ def _find_main_script() -> str:
 _main_path = _find_main_script()
 
 _ns: dict = {"_NUKE_EXPORT_IMPORTED": True}
-# Inject DaVinci Resolve globals into the namespace
 for _g in ("resolve", "fu", "bmd"):
     if _g in globals():
         _ns[_g] = globals()[_g]
@@ -98,15 +116,16 @@ for _g in ("resolve", "fu", "bmd"):
 with open(_main_path, "r", encoding="utf-8") as _f:
     exec(compile(_f.read(), _main_path, "exec"), _ns)
 
-# Pull out the functions we need
+_get_resolve = _ns["_get_resolve"]
 has_saved_settings = _ns["has_saved_settings"]
 load_settings = _ns["load_settings"]
 save_settings = _ns["save_settings"]
 build_and_show_ui = _ns["build_and_show_ui"]
 pick_export_item = _ns["pick_export_item"]
+pick_export_items = _ns["pick_export_items"]
 get_selected_clip_data = _ns["get_selected_clip_data"]
-generate_nuke_python = _ns["generate_nuke_python"]
-generate_nuke_tcl = _ns["generate_nuke_tcl"]
+generate_nuke_python_multi = _ns["generate_nuke_python_multi"]
+generate_nuke_tcl_multi = _ns["generate_nuke_tcl_multi"]
 copy_to_clipboard = _ns["copy_to_clipboard"]
 log_clip_info = _ns["log_clip_info"]
 
@@ -117,7 +136,16 @@ log_clip_info = _ns["log_clip_info"]
 
 def main():
     """Quick mode: use saved settings if available, otherwise show UI."""
-    project = resolve.GetProjectManager().GetCurrentProject()  # noqa: F821
+    res = _get_resolve()
+    if res is None:
+        print("Error: Unable to connect to DaVinci Resolve.")
+        return
+    _ns["resolve"] = res
+    pm = res.GetProjectManager()
+    project = pm.GetCurrentProject() if pm else None
+    if project is None:
+        print("Error: No project is currently open.")
+        return
     timeline = project.GetCurrentTimeline()
 
     if not timeline:
@@ -133,42 +161,49 @@ def main():
 
     print(f"Source: {pick.label}")
 
-    # Extract clip data before any dialog, so unsupported clips bail out early.
     clip = get_selected_clip_data(timeline, pick.item)
     if clip is None:
         return
 
-    # Check for saved settings — show UI only on first use
     if has_saved_settings(project):
         settings = load_settings(project)
         print("(Quick mode: using saved settings)")
     else:
         print("No saved settings found — opening settings dialog...")
-        saved = load_settings(project)  # defaults
-        settings = build_and_show_ui(saved)
+        saved = load_settings(project)
+        settings = build_and_show_ui(saved, selected_count=pick.selected_count)
         if settings is None:
             print("Cancelled by user.")
             return
         save_settings(project, settings)
 
-    # Generate output
+    clips = [clip]
+    if settings.export_all_selected:
+        picks = pick_export_items(timeline, multi=True)
+        extracted = []
+        for p in picks:
+            c = get_selected_clip_data(timeline, p.item)
+            if c is not None:
+                extracted.append(c)
+        if extracted:
+            clips = extracted
+
     if settings.output_mode == "Python":
-        output = generate_nuke_python(clip, settings)
+        output = generate_nuke_python_multi(clips, settings)
         output_label = "NUKE PYTHON CODE"
     else:
-        output = generate_nuke_tcl(clip, settings)
+        output = generate_nuke_tcl_multi(clips, settings)
         output_label = "NUKE TCL NODE SETUP"
 
-    # Copy to clipboard
     if copy_to_clipboard(output):
         print(f"\n{'=' * 45}")
-        print(f"{output_label} (Copied to clipboard)")
+        print(f"{output_label} ({len(clips)} clip(s) — Copied to clipboard)")
         print(f"{'=' * 45}\n")
     else:
         print("WARNING: Failed to copy to clipboard. Output printed below:")
 
-    # Log clip info and output
-    log_clip_info(clip, settings)
+    for c in clips:
+        log_clip_info(c, settings)
     print(f"\n{output}")
     print(f"\n{'=' * 45}")
 

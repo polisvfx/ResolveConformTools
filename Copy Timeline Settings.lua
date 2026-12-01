@@ -19,149 +19,415 @@
 --
 --[[
 Copy Timeline Settings
-Version: 1.1
+Version: 1.2
 ]]
 
-function print_table(t, indentation)
-    if indentation == nil then
-        indentation = 0
+local SCRIPT_VERSION = "1.2"
+
+local function safeGetUid(obj)
+    local uid = nil
+    pcall(function() uid = obj:GetUniqueId() end)
+    if uid ~= nil and uid ~= "" then
+        return tostring(uid)
     end
-    local outer_prefix = string.rep("    ", indentation)
-    local inner_prefix = string.rep("    ", indentation + 1)
-    print(outer_prefix, "{")
-    for k, v in pairs(t) do
-        if type(v) == "table" then
-            print(inner_prefix, k, ": ")
-            print_table(v, indentation + 1)
-        elseif type(v) == "string" then
-            print(inner_prefix, k, string.format([[: "%s"]], v))
-        else
-            print(inner_prefix, k, ": ", v)
-        end
+    return nil
+end
+
+local function resolveTargetTimeline(mediaPoolItem, byUid, byName)
+    local tl = nil
+    pcall(function() tl = mediaPoolItem:GetTimeline() end)
+    if tl ~= nil then
+        return tl
     end
-    print(outer_prefix, "}")
-end
-
-
--- Draw window to get user parameters.
-local ui = fu.UIManager
-local disp = bmd.UIDispatcher(ui)
-local width,height = 500,200
-
-win = disp:AddWindow({
-    ID = "MyWin",
-    WindowTitle = "Copy Timeline Settings",
-    Geometry = { 100, 100, width, height },
-    Spacing = 10,
-    ui:VGroup{
-        ID = "root",
-        ui:HGroup{
-            ID = "dst",
-            ui:Label{ID = "SourceAttributes", Text = "Copy Attributes From:"},
-            ui:ComboBox{ID = "SourceTimeline", Text = "Source Timeline:"},
-        },
-        ui:HGroup{
-            ID = "buttons",
-            ui:Button{ID = "cancelButton", Text = "Cancel"},
-            ui:Button{ID = "goButton", Text = "Copy Timeline Settings to Current Bin"},
-        },
-    },
-})
-
--- The window was closed
-function win.On.MyWin.Close(ev)
-    disp:ExitLoop()
-    run_code = false
-end
-
-function win.On.cancelButton.Clicked(ev)
-    print("Cancel Clicked")
-    disp:ExitLoop()
-    run_code = false
-end
-
-function win.On.goButton.Clicked(ev)
-    print("Go Clicked")
-    disp:ExitLoop()
-    run_code = true
-end
-
--- Add your GUI element based event functions here:
-itm = win:GetItems()
-
--- Get timelines
-resolve = Resolve()
-projectManager = resolve:GetProjectManager()
-project = projectManager:GetCurrentProject()
-media_pool = project:GetMediaPool()
-num_timelines = project:GetTimelineCount()
-selected_bin = media_pool:GetCurrentFolder()
-
--- Mapping of timeline name to timeline object
-project_timelines = {}
-timeline_names_alphabetical = {}
-for timeline_idx = 1, num_timelines do
-    runner_timeline = project:GetTimelineByIndex(timeline_idx)
-    project_timelines[runner_timeline:GetName()] = runner_timeline
-    timeline_names_alphabetical[#timeline_names_alphabetical+1] = runner_timeline:GetName()
-end
-
-table.sort(timeline_names_alphabetical)
-for _, timeline_name in pairs(timeline_names_alphabetical) do
-    itm.SourceTimeline:AddItem(timeline_name)
-end
-
-win:Show()
-disp:RunLoop()
-win:Hide()
-
-function copy_all_settings(source_timeline, target_timeline)
-    source_timeline_settings = source_timeline:GetSetting()
-    for setting_name, setting_value in pairs(source_timeline_settings) do
-        result = target_timeline:SetSetting(setting_name, setting_value)
+    local uid = safeGetUid(mediaPoolItem)
+    if uid and byUid[uid] then
+        return byUid[uid]
     end
-    -- Do it again because the order apparently matters lol
-    for setting_name, setting_value in pairs(source_timeline_settings) do
-        result = target_timeline:SetSetting(setting_name, setting_value)
-        if result then
-            print("Successfully Set ", setting_name, " to ", setting_value)
-        else
-            print("Failed to    Set ", setting_name, " to ", setting_value)
-        end
+    local name = mediaPoolItem:GetName()
+    if name and byName[name] then
+        return byName[name]
     end
+    return nil
 end
 
-if run_code then
-    source_timeline_name = itm.SourceTimeline.CurrentText
-    source_timeline = project_timelines[source_timeline_name]
-
-    if source_timeline == nil then
-        print("Could not resolve the source timeline: ", source_timeline_name)
-    else
-        -- Iterate through timelines in the current folder.
-        for _, media_pool_item in pairs(selected_bin:GetClipList()) do
-            -- Check if it's a timeline. `type(x) == nil` can never be true --
-            -- type() always returns a string -- so the old test skipped
-            -- nothing and a nil entry reached GetClipProperty and errored.
-            if media_pool_item == nil or type(media_pool_item) ~= "userdata" then
-                print("Skipping non-clip entry: ", tostring(media_pool_item))
-            elseif media_pool_item:GetClipProperty("Type") == "Timeline" then
-                curr_timeline_name = media_pool_item:GetName()
-                curr_timeline = project_timelines[curr_timeline_name]
-                if curr_timeline == nil then
-                    -- Two bins may hold timelines of the same name, and the
-                    -- name map keeps only one of them.
-                    print("Skipping '", curr_timeline_name,
-                          "': no timeline of that name in the project")
-                elseif curr_timeline_name == source_timeline_name then
-                    print("Skipping '", curr_timeline_name,
-                          "': it is the source timeline")
-                else
-                    print("\n\nCopying settings from timeline ", source_timeline_name, " --> ", curr_timeline_name)
-                    copy_all_settings(source_timeline, curr_timeline)
+local function collectFolderTimelines(folder, includeSubfolders, out, seenKeys, byUid, byName, depth)
+    depth = depth or 0
+    if folder == nil or depth > 16 then
+        return
+    end
+    local clips = folder:GetClipList()
+    if type(clips) == "table" then
+        for _, item in pairs(clips) do
+            if item ~= nil and type(item) == "userdata" then
+                local isTimeline = false
+                pcall(function() isTimeline = (item:GetClipProperty("Type") == "Timeline") end)
+                if not isTimeline then
+                    pcall(function() isTimeline = (item:GetTimeline() ~= nil) end)
+                end
+                if isTimeline then
+                    local tl = resolveTargetTimeline(item, byUid, byName)
+                    local key = (tl and safeGetUid(tl)) or safeGetUid(item) or item:GetName()
+                    if tl ~= nil and key and not seenKeys[key] then
+                        seenKeys[key] = true
+                        table.insert(out, {
+                            name = tl:GetName() or item:GetName() or "Unnamed",
+                            timeline = tl,
+                            uid = safeGetUid(tl),
+                        })
+                    elseif tl == nil then
+                        table.insert(out, {
+                            name = item:GetName() or "Unnamed",
+                            timeline = nil,
+                            uid = nil,
+                        })
+                    end
                 end
             end
         end
-        print("Done!")
+    end
+    if includeSubfolders then
+        local subs = folder:GetSubFolderList()
+        if type(subs) == "table" then
+            for _, sub in pairs(subs) do
+                collectFolderTimelines(sub, true, out, seenKeys, byUid, byName, depth + 1)
+            end
+        end
     end
 end
+
+local function collectSelectedTimelines(mediaPool, out, seenKeys, byUid, byName)
+    local selected = nil
+    pcall(function() selected = mediaPool:GetSelectedClips() end)
+    if type(selected) ~= "table" then
+        return
+    end
+    for _, item in pairs(selected) do
+        if item ~= nil and type(item) == "userdata" then
+            local isTimeline = false
+            pcall(function() isTimeline = (item:GetClipProperty("Type") == "Timeline") end)
+            if not isTimeline then
+                pcall(function() isTimeline = (item:GetTimeline() ~= nil) end)
+            end
+            if isTimeline then
+                local tl = resolveTargetTimeline(item, byUid, byName)
+                local key = (tl and safeGetUid(tl)) or safeGetUid(item) or item:GetName()
+                if tl ~= nil and key and not seenKeys[key] then
+                    seenKeys[key] = true
+                    table.insert(out, {
+                        name = tl:GetName() or item:GetName() or "Unnamed",
+                        timeline = tl,
+                        uid = safeGetUid(tl),
+                    })
+                elseif tl == nil then
+                    table.insert(out, {
+                        name = item:GetName() or "Unnamed",
+                        timeline = nil,
+                        uid = nil,
+                    })
+                end
+            end
+        end
+    end
+end
+
+local function copyAllSettings(sourceTimeline, targetTimeline)
+    local sourceSettings = sourceTimeline:GetSetting()
+    if type(sourceSettings) ~= "table" then
+        print("  ERROR: Could not read settings from source timeline.")
+        return 0, 0, 0
+    end
+    local targetSettings = targetTimeline:GetSetting()
+    if type(targetSettings) ~= "table" then
+        targetSettings = {}
+    end
+
+    local applied = 0
+    local matching = 0
+    local failedKeys = {}
+
+    -- Apply useCustomSettings first so resolution/FPS/custom fields take.
+    local customVal = sourceSettings["useCustomSettings"]
+    if customVal ~= nil then
+        if targetSettings["useCustomSettings"] ~= customVal then
+            if targetTimeline:SetSetting("useCustomSettings", customVal) then
+                applied = applied + 1
+            else
+                table.insert(failedKeys, "useCustomSettings")
+            end
+        else
+            matching = matching + 1
+        end
+    end
+
+    local pending = {}
+    for k, v in pairs(sourceSettings) do
+        if k ~= "useCustomSettings" then
+            if targetSettings[k] == v then
+                matching = matching + 1
+            else
+                table.insert(pending, { key = k, value = v })
+            end
+        end
+    end
+    table.sort(pending, function(a, b) return tostring(a.key) < tostring(b.key) end)
+
+    local retry = {}
+    for _, entry in ipairs(pending) do
+        local ok = targetTimeline:SetSetting(entry.key, entry.value)
+        if ok then
+            applied = applied + 1
+        else
+            table.insert(retry, entry)
+        end
+    end
+
+    -- Single retry only for settings that returned false (order dependency).
+    local afterPass = targetTimeline:GetSetting()
+    if type(afterPass) ~= "table" then
+        afterPass = {}
+    end
+    for _, entry in ipairs(retry) do
+        if afterPass[entry.key] == entry.value then
+            applied = applied + 1
+        elseif targetTimeline:SetSetting(entry.key, entry.value) then
+            applied = applied + 1
+        else
+            table.insert(failedKeys, tostring(entry.key))
+        end
+    end
+
+    print(string.format("  Result: %d applied, %d already matched, %d failed",
+        applied, matching, #failedKeys))
+    if #failedKeys > 0 then
+        print("  Failed keys: " .. table.concat(failedKeys, ", "))
+    end
+    return applied, matching, #failedKeys
+end
+
+local function main()
+    local resolve = (bmd and bmd.scriptapp and bmd.scriptapp("Resolve")) or (Resolve and Resolve())
+    if resolve == nil then
+        print("Error: Unable to connect to DaVinci Resolve.")
+        return
+    end
+    local fuObj = (fu ~= nil) and fu or resolve:Fusion()
+    if fuObj == nil then
+        print("Error: Unable to get Fusion UI manager.")
+        return
+    end
+    local projectManager = resolve:GetProjectManager()
+    if projectManager == nil then
+        print("Error: Unable to get Project Manager.")
+        return
+    end
+    local project = projectManager:GetCurrentProject()
+    if project == nil then
+        print("Error: No project is currently open.")
+        return
+    end
+    local mediaPool = project:GetMediaPool()
+    if mediaPool == nil then
+        print("Error: Unable to get Media Pool.")
+        return
+    end
+    local selectedBin = mediaPool:GetCurrentFolder()
+    if selectedBin == nil then
+        print("Error: No Media Pool bin is selected.")
+        return
+    end
+
+    local numTimelines = project:GetTimelineCount() or 0
+    if numTimelines == 0 then
+        print("Error: No timelines exist in the current project.")
+        return
+    end
+
+    local entries = {}
+    local nameCounts = {}
+    local byUid = {}
+    local byName = {}
+    for idx = 1, numTimelines do
+        local tl = project:GetTimelineByIndex(idx)
+        if tl ~= nil then
+            local name = tl:GetName() or ("Timeline " .. idx)
+            local uid = safeGetUid(tl)
+            nameCounts[name] = (nameCounts[name] or 0) + 1
+            table.insert(entries, {
+                index = idx,
+                timeline = tl,
+                name = name,
+                uid = uid,
+            })
+            if uid then
+                byUid[uid] = tl
+            end
+            if byName[name] == nil then
+                byName[name] = tl
+            else
+                -- Ambiguous name: clear fallback so we rely on GetTimeline/UID.
+                byName[name] = false
+            end
+        end
+    end
+    for k, v in pairs(byName) do
+        if v == false then byName[k] = nil end
+    end
+
+    if #entries == 0 then
+        print("Error: Could not resolve any timelines in the project.")
+        return
+    end
+
+    local seenNameIdx = {}
+    for _, entry in ipairs(entries) do
+        if (nameCounts[entry.name] or 0) > 1 then
+            seenNameIdx[entry.name] = (seenNameIdx[entry.name] or 0) + 1
+            entry.label = string.format("%s (#%d)", entry.name, seenNameIdx[entry.name])
+        else
+            entry.label = entry.name
+        end
+    end
+    table.sort(entries, function(a, b)
+        if a.label:lower() == b.label:lower() then
+            return a.index < b.index
+        end
+        return a.label:lower() < b.label:lower()
+    end)
+
+    local currentTl = project:GetCurrentTimeline()
+    local currentUid = currentTl and safeGetUid(currentTl)
+    local currentName = currentTl and currentTl:GetName()
+    local defaultSourceIdx = 0
+    for i, entry in ipairs(entries) do
+        if currentUid and entry.uid and entry.uid == currentUid then
+            defaultSourceIdx = i - 1
+            break
+        elseif not currentUid and currentName and entry.name == currentName then
+            defaultSourceIdx = i - 1
+            break
+        end
+    end
+
+    local ui = fuObj.UIManager
+    local disp = bmd.UIDispatcher(ui)
+    local width, height = 520, 230
+
+    local win = disp:AddWindow({
+        ID = "MyWin",
+        WindowTitle = "Copy Timeline Settings (v" .. SCRIPT_VERSION .. ")",
+        Geometry = { 100, 100, width, height },
+        Spacing = 10,
+        ui:VGroup{
+            ID = "root",
+            ui:HGroup{
+                ui:Label{ ID = "SourceAttributes", Text = "Copy Settings From:", Weight = 0.32 },
+                ui:ComboBox{ ID = "SourceTimeline", Weight = 0.68 },
+            },
+            ui:HGroup{
+                ui:Label{ ID = "TargetScopeLabel", Text = "Target Timelines:", Weight = 0.32 },
+                ui:ComboBox{ ID = "TargetScope", Weight = 0.68 },
+            },
+            ui:CheckBox{
+                ID = "IncludeSubfolders",
+                Text = "Include subfolders when targeting Current Bin",
+                Checked = false,
+            },
+            ui:Label{ ID = "ScopeStatus", Text = "", WordWrap = true },
+            ui:VGap(6),
+            ui:HGroup{
+                ID = "buttons",
+                ui:Button{ ID = "cancelButton", Text = "Cancel" },
+                ui:Button{ ID = "goButton", Text = "Copy Timeline Settings" },
+            },
+        },
+    })
+
+    local itm = win:GetItems()
+    for _, entry in ipairs(entries) do
+        itm.SourceTimeline:AddItem(entry.label)
+    end
+    itm.SourceTimeline.CurrentIndex = defaultSourceIdx
+
+    itm.TargetScope:AddItem("Current bin")
+    itm.TargetScope:AddItem("Selected timelines in Media Pool")
+    itm.TargetScope.CurrentIndex = 0
+
+    local function gatherTargets(scopeIdx, includeSub)
+        local targets = {}
+        local seen = {}
+        local binNow = mediaPool:GetCurrentFolder() or selectedBin
+        local binName = (binNow and binNow:GetName()) or "Root"
+        if scopeIdx == 1 then
+            collectSelectedTimelines(mediaPool, targets, seen, byUid, byName)
+            return targets, string.format("Target: Selected in Media Pool (%d timeline(s) found)", #targets)
+        else
+            collectFolderTimelines(binNow, includeSub, targets, seen, byUid, byName)
+            return targets, string.format("Target: Bin '%s' (%d timeline(s) found)", binName, #targets)
+        end
+    end
+
+    local function updateScopeUI()
+        local isBin = (itm.TargetScope.CurrentIndex == 0)
+        itm.IncludeSubfolders.Enabled = isBin
+        local _, statusText = gatherTargets(itm.TargetScope.CurrentIndex, itm.IncludeSubfolders.Checked)
+        itm.ScopeStatus.Text = statusText
+    end
+    updateScopeUI()
+
+    local runCode = false
+    function win.On.TargetScope.CurrentIndexChanged(ev) updateScopeUI() end
+    function win.On.IncludeSubfolders.Clicked(ev) updateScopeUI() end
+    function win.On.MyWin.Close(ev) runCode = false; disp:ExitLoop() end
+    function win.On.cancelButton.Clicked(ev) runCode = false; disp:ExitLoop() end
+    function win.On.goButton.Clicked(ev) runCode = true; disp:ExitLoop() end
+
+    win:Show()
+    disp:RunLoop()
+    win:Hide()
+
+    if not runCode then
+        print("Operation canceled by user.")
+        return
+    end
+
+    local chosenIdx = (itm.SourceTimeline.CurrentIndex or 0) + 1
+    local sourceEntry = entries[chosenIdx]
+    if sourceEntry == nil or sourceEntry.timeline == nil then
+        print("Could not resolve the selected source timeline.")
+        return
+    end
+
+    local targets = gatherTargets(itm.TargetScope.CurrentIndex, itm.IncludeSubfolders.Checked)
+    if #targets == 0 then
+        print("No target timelines found in the chosen scope.")
+        return
+    end
+
+    local updated = 0
+    local skipped = 0
+    local totalFailed = 0
+    for _, target in ipairs(targets) do
+        local isSame = false
+        if sourceEntry.uid and target.uid then
+            isSame = (sourceEntry.uid == target.uid)
+        elseif target.timeline ~= nil then
+            isSame = (target.name == sourceEntry.name and (nameCounts[sourceEntry.name] or 0) == 1)
+        end
+        if target.timeline == nil then
+            print(string.format("Skipping '%s': could not resolve timeline object", target.name))
+            skipped = skipped + 1
+        elseif isSame then
+            print(string.format("Skipping '%s': it is the source timeline", target.name))
+            skipped = skipped + 1
+        else
+            print(string.format("\nCopying settings from '%s' --> '%s'", sourceEntry.label, target.name))
+            local _, _, failed = copyAllSettings(sourceEntry.timeline, target.timeline)
+            updated = updated + 1
+            totalFailed = totalFailed + failed
+        end
+    end
+    print(string.format("\nDone! Updated %d timeline(s), skipped %d, failed setting keys: %d.",
+        updated, skipped, totalFailed))
+end
+
+main()

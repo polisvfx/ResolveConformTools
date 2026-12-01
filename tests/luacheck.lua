@@ -22,7 +22,6 @@ local base = repoRoot()
 print("Repo root: " .. base)
 
 local files = {
-    "Generate All Clips Timeline.lua",
     "Shot Numbering.lua",
     "Shot Numbering (Clip Name).lua",
     "Mark Duplicate Clips.lua",

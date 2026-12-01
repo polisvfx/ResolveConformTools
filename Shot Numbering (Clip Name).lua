@@ -20,7 +20,7 @@
 --
 
 -- Script to set sequential shot numbers as Clip Names on timeline items
--- Version: 1.2
+-- Version: 1.3
 -- Requires: DaVinci Resolve 20.2+ (uses TimelineItem:SetName API)
 --
 -- Uses TimelineItem:SetName() to rename each clip instance on the timeline.
@@ -29,29 +29,43 @@
 -- Original clip names can be preserved as a suffix.
 --
 -- Scope can be limited to the clips selected on the timeline, which needs
--- Timeline:GetSelectedClips() (DaVinci Resolve 21.0.4+). Two numbering modes are
--- offered when scoped:
---   Keep full-timeline numbers - number the whole timeline as usual but only
---     rename the selected clips, so they match an unscoped run.
---   Renumber from the first number - treat the selection as if it were the
---     entire timeline.
--- On builds without the API the scope control is disabled and behaviour is
--- unchanged.
---
--- A third numbering mode, "Start at a custom number", numbers the scope (the
--- selection, or the whole timeline) from a start number you choose. Its default
--- is the next number after the highest one already on the timeline for the
--- current prefix, so newly added clips continue the existing sequence.
+-- Timeline:GetSelectedClips() (DaVinci Resolve 21.0.4+). If 'Selected clips only'
+-- is chosen and nothing (or no video clip) is selected, the script aborts safely
+-- without renaming or restoring any clips.
 
-local SCRIPT_VERSION = "1.2"
+local SCRIPT_VERSION = "1.3"
+local PREFS_KEY = "ResolveConformTools.ShotNumberingClipName"
+
+-- Known media extensions for StripMediaExtension (preserves .v002 and dotted stems)
+local MEDIA_EXTENSIONS = {
+    mov = true, mp4 = true, mxf = true, r3d = true, braw = true, ari = true,
+    arx = true, exr = true, dpx = true, tif = true, tiff = true, png = true,
+    jpg = true, jpeg = true, tga = true, cin = true, dng = true, avi = true,
+    mkv = true, wav = true, aif = true, aiff = true, mp3 = true, crm = true,
+    mts = true, m4v = true, webm = true, psd = true, ogg = true, aac = true,
+    flac = true, m2ts = true, mpg = true, mpeg = true, jp2 = true, j2k = true,
+    hdr = true,
+}
 
 -- Get Resolve API and Fusion object
 local resolve = bmd.scriptapp("Resolve")
+if resolve == nil then
+    print("Error: Unable to connect to DaVinci Resolve.")
+    return
+end
 local fusion = resolve:Fusion()
 
 -- Get current project and timeline
 local projectManager = resolve:GetProjectManager()
+if projectManager == nil then
+    print("Error: Unable to get Project Manager.")
+    return
+end
 local project = projectManager:GetCurrentProject()
+if project == nil then
+    print("Error: No project is currently open.")
+    return
+end
 local timeline = project:GetCurrentTimeline()
 
 if timeline == nil then
@@ -59,11 +73,6 @@ if timeline == nil then
     return
 end
 
--- Re-fetch the timeline the user is actually looking at.
--- The module-level `timeline` handle is captured at load time, i.e. before the
--- config dialog runs. The dialog is not application-modal - the user can (and for
--- the scope option must be able to) click clips and even switch timelines while
--- it is open - so anything that runs after the dialog closes should ask again.
 function GetActiveTimeline()
     local tl = nil
     pcall(function() tl = project:GetCurrentTimeline() end)
@@ -71,7 +80,6 @@ function GetActiveTimeline()
 end
 
 
--- Does this build expose Timeline:GetSelectedClips()? (DaVinci Resolve 21.0.4+)
 function HasTimelineSelectionAPI(tl)
     local present = false
     pcall(function() present = (tl.GetSelectedClips ~= nil) end)
@@ -79,9 +87,6 @@ function HasTimelineSelectionAPI(tl)
 end
 
 
--- Returns an array of selected TimelineItems, or nil when the API is missing.
--- nil (unsupported) and {} (supported, nothing selected) are deliberately
--- distinct: they produce different messages and different fallbacks.
 function GetTimelineSelection(tl)
     if not HasTimelineSelectionAPI(tl) then return nil end
     local items = {}
@@ -98,12 +103,6 @@ function GetTimelineSelection(tl)
 end
 
 
--- Stable key for a TimelineItem across separate API calls.
--- Resolve hands back a fresh wrapper object per call, so neither `==` nor identity
--- works between the selection list and the per-track walk (verified on 21.0.4.5:
--- both are false for the same item fetched twice). GetUniqueId() is stable across
--- calls and distinct per instance of a source clip, so it is the real key; the
--- geometric fallback only matters on a build that lacks it.
 function TimelineItemKey(item)
     if item == nil then return nil end
 
@@ -127,31 +126,26 @@ end
 
 
 -- Flags the entries of `orderedItems` that are in the timeline selection.
--- Returns orderedItems, selectedOnly, scopeLabel where selectedOnly == nil means
--- the scope collapsed back to the whole timeline (for any reason, each of which
--- prints its own explanation).
---
--- Audio and subtitle items need no explicit filter here: orderedItems only ever
--- contains video-track items, so a selected audio item simply never matches.
+-- Returns orderedItems, selectedOnly, scopeLabel, aborted.
 function ApplySelectionScope(orderedItems, wantSelectionOnly, tl)
     for _, itemData in ipairs(orderedItems) do
         itemData.selected = false
     end
 
     if not wantSelectionOnly then
-        return orderedItems, nil, "Whole timeline"
+        return orderedItems, nil, "Whole timeline", false
     end
 
     local selection = GetTimelineSelection(tl)
     if selection == nil then
         print("NOTE: This DaVinci Resolve build has no Timeline:GetSelectedClips()")
         print("      (added in 21.0.4). Falling back to the whole timeline.")
-        return orderedItems, nil, "Whole timeline (selection API unavailable)"
+        return orderedItems, nil, "Whole timeline (selection API unavailable)", false
     end
     if #selection == 0 then
-        print("NOTE: 'Selected clips only' was chosen, but nothing is selected on")
-        print("      the timeline. Falling back to the whole timeline.")
-        return orderedItems, nil, "Whole timeline (nothing was selected)"
+        print("WARNING: 'Selected clips only' was chosen, but nothing is selected on")
+        print("         the timeline. Aborting without making changes.")
+        return orderedItems, {}, "Selected clips only (nothing selected)", true
     end
 
     local selectedKeys = {}
@@ -176,38 +170,62 @@ function ApplySelectionScope(orderedItems, wantSelectionOnly, tl)
     end
 
     if #selectedOnly == 0 then
-        print(string.format("NOTE: %d item(s) selected, but none are video clips on", #selection))
-        print("      this timeline. Falling back to the whole timeline.")
-        return orderedItems, nil, "Whole timeline (no video clips selected)"
+        print(string.format("WARNING: %d item(s) selected, but none are video clips in scope", #selection))
+        print("         on this timeline. Aborting without making changes.")
+        return orderedItems, {}, "Selected clips only (no video clips selected)", true
     end
 
     local ignored = #selection - #selectedOnly
     if ignored > 0 then
-        print(string.format("  Ignoring %d selected item(s) that are not video clips on this timeline.", ignored))
+        print(string.format("  Ignoring %d selected item(s) that are not video clips in scope.", ignored))
     end
     return orderedItems, selectedOnly,
         string.format("Selected clips only (%d of %d timeline items)",
-            #selectedOnly, #orderedItems)
+            #selectedOnly, #orderedItems), false
+end
+
+
+local function isTrackEnabled(tl, trackType, trackIndex)
+    local enabled = true
+    pcall(function()
+        local val = tl:GetIsTrackEnabled(trackType, trackIndex)
+        if val == false then enabled = false end
+    end)
+    return enabled
+end
+
+local function isClipEnabled(item)
+    local enabled = true
+    pcall(function()
+        local val = item:GetClipEnabled()
+        if val == false then enabled = false end
+    end)
+    return enabled
 end
 
 
 -- Function to get all timeline items ordered by their position
-function GetOrderedTimelineItems(tl)
+function GetOrderedTimelineItems(tl, skipDisabled)
     tl = tl or GetActiveTimeline()
+    skipDisabled = (skipDisabled == true)
     local trackTypes = {"video"}
     local allItems = {}
     for _, trackType in ipairs(trackTypes) do
         local trackCount = tl:GetTrackCount(trackType)
         for trackIndex = trackCount, 1, -1 do
-            local trackItems = tl:GetItemListInTrack(trackType, trackIndex)
-            if trackItems then
-                for _, item in ipairs(trackItems) do
-                    table.insert(allItems, {
-                        item = item,
-                        start = item:GetStart(),
-                        trackType = trackType,
-                        trackIndex = trackIndex
-                    })
+            if not (skipDisabled and not isTrackEnabled(tl, trackType, trackIndex)) then
+                local trackItems = tl:GetItemListInTrack(trackType, trackIndex)
+                if trackItems then
+                    for _, item in ipairs(trackItems) do
+                        if not (skipDisabled and not isClipEnabled(item)) then
+                            table.insert(allItems, {
+                                item = item,
+                                start = item:GetStart(),
+                                trackType = trackType,
+                                trackIndex = trackIndex
+                            })
+                        end
+                    end
                 end
             end
         end
@@ -222,8 +240,16 @@ function GetOrderedTimelineItems(tl)
 end
 
 
--- Highest shot number already used on the timeline for `prefix`, read from the
--- clip names (e.g. "SH_0120" or "SH_0120_clipA" -> 120). nil when none match.
+function StripMediaExtension(name)
+    if type(name) ~= "string" then return name end
+    local stem, ext = name:match("^(.+)%.([^.]+)$")
+    if stem and stem ~= "" and ext and MEDIA_EXTENSIONS[ext:lower()] then
+        return stem
+    end
+    return name
+end
+
+
 function FindHighestShotNumber(items, prefix)
     prefix = prefix or ""
     local highest = nil
@@ -240,22 +266,19 @@ function FindHighestShotNumber(items, prefix)
 end
 
 
--- The number the next new shot would normally get: one increment past the highest
--- existing number, or the first number (one increment) on an unnumbered timeline.
 function NextShotNumber(items, prefix, increment)
     local highest = FindHighestShotNumber(items, prefix)
-    if highest == nil then return increment end
-    return highest + increment
+    local n = (highest == nil) and increment or (highest + increment)
+    if n < 0 then n = 0 end
+    if n > 999999999 then n = 999999999 end
+    return n
 end
 
 
--- Function to restore clip names from their Media Pool source.
--- `itemList` restricts the sweep; defaults to the whole timeline. Callers pass the
--- scoped list: an unscoped restore is destructive and asymmetric, since a user who
--- had just renamed five selected clips would otherwise rename the whole timeline.
 function RestoreOriginalClipNames(itemList)
     local items = itemList or GetOrderedTimelineItems()
     local restoredCount = 0
+    local skippedNoMedia = 0
     print("Restoring original clip names from Media Pool items...")
     for _, itemData in ipairs(items) do
         local timelineItem = itemData.item
@@ -266,22 +289,32 @@ function RestoreOriginalClipNames(itemList)
                 if timelineItem:SetName(originalName) then
                     restoredCount = restoredCount + 1
                 else
-                    print(string.format("  WARNING: Failed to restore name for clip at T%d @ %d", itemData.trackIndex, itemData.start))
+                    print(string.format("  WARNING: Failed to restore name for clip at T%d @ %d",
+                        itemData.trackIndex, itemData.start))
                 end
             end
+        else
+            skippedNoMedia = skippedNoMedia + 1
         end
     end
     print(string.format("Completed: Restored original names on %d clips", restoredCount))
+    if skippedNoMedia > 0 then
+        print(string.format("  Skipped %d item(s) without a Media Pool source (titles/generators).", skippedNoMedia))
+    end
     return restoredCount
 end
 
 
--- Function to show configuration dialog
-function ShowConfigDialog()
-    local ui = fusion.UIManager
-    local disp = bmd.UIDispatcher(ui)
-    -- Defaults reproduce the pre-1.1 behaviour exactly.
-    local config = {
+local function hasSetNameAPI(tl)
+    local items = GetOrderedTimelineItems(tl, false)
+    if #items == 0 then return true end
+    local present = false
+    pcall(function() present = (items[1].item.SetName ~= nil) end)
+    return present
+end
+
+local function loadSavedConfig()
+    local cfg = {
         prefix = "SH_",
         padding = 4,
         increment = 10,
@@ -289,14 +322,57 @@ function ShowConfigDialog()
         separator = "_",
         selectedOnly = false,
         numbering = "keep",
-        startNumber = nil
+        startNumber = nil,
+        skipDisabled = false,
     }
+    if not fusion then return cfg end
+    pcall(function()
+        local p = fusion:GetData(PREFS_KEY .. ".prefix")
+        if type(p) == "string" then cfg.prefix = p end
+        local pad = tonumber(fusion:GetData(PREFS_KEY .. ".padding"))
+        if pad and pad >= 1 and pad <= 10 then cfg.padding = math.floor(pad) end
+        local inc = tonumber(fusion:GetData(PREFS_KEY .. ".increment"))
+        if inc and inc >= 1 and inc <= 1000 then cfg.increment = math.floor(inc) end
+        local sep = fusion:GetData(PREFS_KEY .. ".separator")
+        if type(sep) == "string" then cfg.separator = sep end
+        local incOrig = fusion:GetData(PREFS_KEY .. ".includeOriginalName")
+        if incOrig ~= nil then cfg.includeOriginalName = (incOrig == true) end
+        local sel = fusion:GetData(PREFS_KEY .. ".selectedOnly")
+        if sel ~= nil then cfg.selectedOnly = (sel == true) end
+        local num = fusion:GetData(PREFS_KEY .. ".numbering")
+        if num == "keep" or num == "renumber" or num == "custom" then cfg.numbering = num end
+        local sd = fusion:GetData(PREFS_KEY .. ".skipDisabled")
+        if sd ~= nil then cfg.skipDisabled = (sd == true) end
+    end)
+    return cfg
+end
+
+local function saveConfig(cfg)
+    if not fusion then return end
+    pcall(function()
+        fusion:SetData(PREFS_KEY .. ".prefix", cfg.prefix)
+        fusion:SetData(PREFS_KEY .. ".padding", cfg.padding)
+        fusion:SetData(PREFS_KEY .. ".increment", cfg.increment)
+        fusion:SetData(PREFS_KEY .. ".separator", cfg.separator)
+        fusion:SetData(PREFS_KEY .. ".includeOriginalName", cfg.includeOriginalName)
+        fusion:SetData(PREFS_KEY .. ".selectedOnly", cfg.selectedOnly)
+        fusion:SetData(PREFS_KEY .. ".numbering", cfg.numbering)
+        fusion:SetData(PREFS_KEY .. ".skipDisabled", cfg.skipDisabled)
+    end)
+end
+
+
+-- Function to show configuration dialog
+function ShowConfigDialog()
+    local ui = fusion.UIManager
+    local disp = bmd.UIDispatcher(ui)
+    local config = loadSavedConfig()
     local result = nil
 
     local win = disp:AddWindow({
         WindowTitle = "Shot Numbering - Clip Name (v" .. SCRIPT_VERSION .. ")",
         ID = "ConfigWin",
-        Geometry = { 100, 100, 470, 480 },
+        Geometry = { 100, 100, 480, 500 },
         Spacing = 10,
         ui:VGroup{ ID = "root", Weight = 1.0,
             ui:HGroup{
@@ -330,6 +406,11 @@ function ShowConfigDialog()
             },
             ui:Label{ ID = "ScopeNote", Text = "", WordWrap = true },
             ui:CheckBox{
+                ID = "SkipDisabledCheckBox",
+                Text = "Skip disabled tracks and clips",
+                Checked = config.skipDisabled
+            },
+            ui:CheckBox{
                 ID = "IncludeOriginalCheckBox",
                 Text = "Append original clip name as suffix",
                 Checked = config.includeOriginalName
@@ -339,9 +420,9 @@ function ShowConfigDialog()
                 Text = "Requires DaVinci Resolve 20.2+. Uses TimelineItem:SetName() to rename each clip instance independently. The Media Pool source clip is not affected.",
                 WordWrap = true
             },
-            ui:VGap(10),
+            ui:VGap(8),
             ui:Button{ ID = "RestoreButton", Text = "Restore Original Clip Names" },
-            ui:VGap(10),
+            ui:VGap(8),
             ui:HGroup{ Weight = 0,
                 ui:Button{ ID = "CancelButton", Text = "Cancel" },
                 ui:Button{ ID = "OKButton", Text = "Run Numbering" }
@@ -357,21 +438,62 @@ function ShowConfigDialog()
     itm.NumberingCombo:AddItem("Renumber selection from the first number")
     itm.NumberingCombo:AddItem("Start at a custom number")
 
-    -- The start number defaults to the next number a new shot would normally get,
-    -- and follows Prefix/Increment edits until the user types their own value.
+    local hasSelApi = HasTimelineSelectionAPI(GetActiveTimeline())
+    if hasSelApi and config.selectedOnly then
+        itm.ScopeCombo.CurrentIndex = 1
+    else
+        itm.ScopeCombo.CurrentIndex = 0
+    end
+    if config.numbering == "custom" then
+        itm.NumberingCombo.CurrentIndex = 2
+    elseif config.numbering == "renumber" and itm.ScopeCombo.CurrentIndex == 1 then
+        itm.NumberingCombo.CurrentIndex = 1
+    else
+        itm.NumberingCombo.CurrentIndex = 0
+    end
+
+    -- Cache clip names once on open (re-fetched on Next free click) so typing
+    -- in PrefixInput never triggers Resolve IPC scans per keystroke.
+    local cachedNames = {}
+    local function refreshNameCache()
+        cachedNames = {}
+        local items = GetOrderedTimelineItems(GetActiveTimeline(), itm.SkipDisabledCheckBox.Checked)
+        for _, itemData in ipairs(items) do
+            local name = nil
+            pcall(function() name = itemData.item:GetName() end)
+            if type(name) == "string" then
+                table.insert(cachedNames, name)
+            end
+        end
+    end
+
+    local function nextFromCache(prefix, increment)
+        prefix = prefix or ""
+        local highest = nil
+        for _, name in ipairs(cachedNames) do
+            if name:sub(1, #prefix) == prefix then
+                local digits = name:sub(#prefix + 1):match("^(%d+)")
+                local n = digits and tonumber(digits)
+                if n and (highest == nil or n > highest) then highest = n end
+            end
+        end
+        local n = (highest == nil) and increment or (highest + increment)
+        if n < 0 then n = 0 end
+        if n > 999999999 then n = 999999999 end
+        return n
+    end
+
     local startEdited = false
     local settingStart = false
-    local function refreshStartDefault()
-        local n = NextShotNumber(GetOrderedTimelineItems(GetActiveTimeline()),
-            itm.PrefixInput.Text, itm.IncrementInput.Value)
+    local function refreshStartDefault(rescan)
+        if rescan then refreshNameCache() end
+        local n = nextFromCache(itm.PrefixInput.Text, itm.IncrementInput.Value)
         settingStart = true
         itm.StartInput.Value = n
         settingStart = false
         startEdited = false
     end
     local function updateNumberingEnables()
-        -- Keep vs Renumber only differ for a selection; the custom start applies
-        -- to either scope, so the combo itself stays usable on the whole timeline.
         if itm.ScopeCombo.CurrentIndex ~= 1 and itm.NumberingCombo.CurrentIndex == 1 then
             itm.NumberingCombo.CurrentIndex = 0
         end
@@ -379,54 +501,42 @@ function ShowConfigDialog()
         itm.StartInput.Enabled = custom
         itm.StartResetButton.Enabled = custom
     end
-    refreshStartDefault()
+    refreshNameCache()
+    refreshStartDefault(false)
     updateNumberingEnables()
 
-    if not HasTimelineSelectionAPI(GetActiveTimeline()) then
+    if not hasSetNameAPI(GetActiveTimeline()) then
+        itm.ScopeNote.Text = "WARNING: TimelineItem:SetName() is unavailable on this Resolve build (requires 20.2+)."
+    elseif not hasSelApi then
         itm.ScopeCombo.Enabled = false
         itm.ScopeNote.Text = "'Selected clips only' needs DaVinci Resolve 21.0.4 or newer."
     else
         itm.ScopeNote.Text = "Selection is read when this dialog closes, so you can select clips now."
     end
 
-    function win.On.ScopeCombo.CurrentIndexChanged(ev)
-        updateNumberingEnables()
-    end
-
-    function win.On.NumberingCombo.CurrentIndexChanged(ev)
-        updateNumberingEnables()
-    end
-
+    function win.On.ScopeCombo.CurrentIndexChanged(ev) updateNumberingEnables() end
+    function win.On.NumberingCombo.CurrentIndexChanged(ev) updateNumberingEnables() end
     function win.On.StartInput.ValueChanged(ev)
         if not settingStart then startEdited = true end
     end
-
     function win.On.PrefixInput.TextChanged(ev)
-        if not startEdited then refreshStartDefault() end
+        if not startEdited then refreshStartDefault(false) end
     end
-
     function win.On.IncrementInput.ValueChanged(ev)
-        if not startEdited then refreshStartDefault() end
+        if not startEdited then refreshStartDefault(false) end
     end
-
-    function win.On.StartResetButton.Clicked(ev)
-        refreshStartDefault()
+    function win.On.SkipDisabledCheckBox.Clicked(ev)
+        if not startEdited then refreshStartDefault(true) else refreshNameCache() end
     end
-
-    function win.On.ConfigWin.Close(ev)
-        disp:ExitLoop()
-    end
-
-    function win.On.CancelButton.Clicked(ev)
-        result = nil
-        disp:ExitLoop()
-    end
-
+    function win.On.StartResetButton.Clicked(ev) refreshStartDefault(true) end
+    function win.On.ConfigWin.Close(ev) disp:ExitLoop() end
+    function win.On.CancelButton.Clicked(ev) result = nil; disp:ExitLoop() end
     function win.On.OKButton.Clicked(ev)
         config.prefix = itm.PrefixInput.Text
         config.padding = itm.PaddingInput.Value
         config.increment = itm.IncrementInput.Value
         config.separator = itm.SeparatorInput.Text
+        config.skipDisabled = itm.SkipDisabledCheckBox.Checked
         config.includeOriginalName = itm.IncludeOriginalCheckBox.Checked
         config.selectedOnly = (itm.ScopeCombo.CurrentIndex == 1)
         local numberingIndex = itm.NumberingCombo.CurrentIndex
@@ -435,22 +545,27 @@ function ShowConfigDialog()
             config.startNumber = itm.StartInput.Value
         elseif numberingIndex == 1 then
             config.numbering = "renumber"
+            config.startNumber = nil
         else
             config.numbering = "keep"
+            config.startNumber = nil
         end
+        saveConfig(config)
         result = config
         disp:ExitLoop()
     end
 
     function win.On.RestoreButton.Clicked(ev)
         print("\n--- Restoring Original Clip Names ---")
-        -- Honour whatever the scope combo says right now, so Restore can never undo
-        -- more than the run it is undoing.
         local tl = GetActiveTimeline()
-        local ordered = GetOrderedTimelineItems(tl)
-        local _, selectedOnly, scopeLabel =
+        local ordered = GetOrderedTimelineItems(tl, itm.SkipDisabledCheckBox.Checked)
+        local _, selectedOnly, scopeLabel, aborted =
             ApplySelectionScope(ordered, itm.ScopeCombo.CurrentIndex == 1, tl)
         print("Scope: " .. scopeLabel)
+        if aborted then
+            itm.RestoreButton.Text = "No video clips selected (nothing restored)"
+            return
+        end
         local restored = RestoreOriginalClipNames(selectedOnly or ordered)
         itm.RestoreButton.Text = string.format("Restored (%d clips, %s)", restored, scopeLabel)
         print("--- Restore Complete ---")
@@ -471,11 +586,12 @@ function Main()
         return false
     end
 
-    local prefix = config.prefix
+    local prefix = config.prefix or ""
     local padding = config.padding
     local shotStep = config.increment
-    local separator = config.separator
+    local separator = config.separator or "_"
     local includeOriginalName = config.includeOriginalName
+    local skipDisabled = (config.skipDisabled == true)
     local formatString = "%0" .. tostring(padding) .. "d"
 
     print("\n--- Starting Shot Numbering - Clip Name (v" .. SCRIPT_VERSION .. ") ---")
@@ -483,20 +599,27 @@ function Main()
     print(string.format("  Prefix: '%s', Padding: %d, Increment: %d", prefix, padding, shotStep))
     print(string.format("  Include original name: %s, Separator: '%s'", includeOriginalName and "Yes" or "No", separator))
 
-    -- Ask for the timeline again: the dialog is not application-modal, so the user
-    -- may have switched timelines (and must have been able to click clips) while it
-    -- was open.
     local tl = GetActiveTimeline()
     print(string.format("  Timeline: %s", tl:GetName()))
 
-    local items = GetOrderedTimelineItems(tl)
+    local items = GetOrderedTimelineItems(tl, skipDisabled)
     if #items == 0 then
         print("\nNo video clips found on the timeline.")
         return false
     end
 
-    local orderedItems, selectedOnly, scopeLabel =
+    if not hasSetNameAPI(tl) then
+        print("\nError: TimelineItem:SetName() is not available on this Resolve build (requires 20.2+).")
+        return false
+    end
+
+    local orderedItems, selectedOnly, scopeLabel, aborted =
         ApplySelectionScope(items, config.selectedOnly, tl)
+    if aborted then
+        print("No clips were renamed.")
+        return false
+    end
+
     local customStart = (config.numbering == "custom")
     local renumberFromScratch = (selectedOnly ~= nil) and (config.numbering == "renumber")
 
@@ -515,17 +638,6 @@ function Main()
             or "keep full-timeline numbers"))
     end
 
-    -- Build the work list. Each entry is { data = itemData, apply = bool }.
-    --
-    -- "keep full-timeline numbers" walks the ENTIRE ordered list so the counter
-    -- advances exactly as an unscoped run would, and only renames selected clips -
-    -- so a selected clip ends up with the same name a full run would have given it.
-    --
-    -- "renumber from scratch" walks only the selection, numbering it from the first
-    -- number as though it were the whole timeline.
-    --
-    -- "custom start" walks only the scope (the selection, or the whole timeline
-    -- when unscoped) and numbers it from the chosen start number.
     local workList = {}
     if customStart then
         for _, itemData in ipairs(selectedOnly or orderedItems) do
@@ -554,7 +666,6 @@ function Main()
     local failedCount = 0
     local skippedOutOfScope = 0
 
-    -- Build preview of first clip name
     local previewNumber = string.format(formatString, currentShotNumberValue)
     local previewName = prefix .. previewNumber
     if includeOriginalName then
@@ -566,28 +677,21 @@ function Main()
     end
     print(string.format("Name pattern: '%s'", previewName))
 
-    for i, entry in ipairs(workList) do
+    for _, entry in ipairs(workList) do
         local itemData = entry.data
         local timelineItem = itemData.item
         local shotNumberStr = string.format(formatString, currentShotNumberValue)
 
-        -- Build the new clip name
         local newName = prefix .. shotNumberStr
 
         if includeOriginalName then
-            -- Get original name from Media Pool item for the suffix
             local originalName = ""
             local mediaPoolItem = timelineItem:GetMediaPoolItem()
             if mediaPoolItem then
                 originalName = mediaPoolItem:GetName() or ""
             end
             if originalName ~= "" then
-                -- Strip file extension from the suffix (e.g. ".mov", ".mxf", ".R3D")
-                local stem = originalName:match("^(.+)%.[^.]+$")
-                if stem and stem ~= "" then
-                    originalName = stem
-                end
-                -- Strip Resolve's file-sequence range suffix (e.g. " [0001-0100]", "_[0001-0100]")
+                originalName = StripMediaExtension(originalName)
                 local trimmed = originalName:match("^(.-)[%s%._%-]*%[%d+%-%d+%]$")
                 if trimmed and trimmed ~= "" then
                     originalName = trimmed
@@ -600,7 +704,6 @@ function Main()
         local clipInfoStr = string.format("'%s' (T%d @ %d)", currentName, itemData.trackIndex, itemData.start)
 
         if not entry.apply then
-            -- Walked only to keep the sequence aligned with a full-timeline run.
             skippedOutOfScope = skippedOutOfScope + 1
         elseif timelineItem:SetName(newName) then
             print(string.format("  Renamed %s -> '%s'", clipInfoStr, newName))

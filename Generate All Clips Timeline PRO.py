@@ -20,13 +20,13 @@
 #
 """
 Generate All Clips Timeline PRO
-Version: 3.3
+Version: 3.4
 
 Two modes.
 
 CREATE: builds a master timeline from the selected timelines, collecting all
-unique source clips, merging overlapping source ranges, and placing them on a
-new timeline. Detects and marks:
+unique source clips, merging overlapping source ranges (with optional head/tail
+pull handles), and placing them on a new timeline. Detects and marks:
 - Duplicate clips (colored markers)
 - Retimed clips (red markers with speed info)
 - Frame holds / freeze frames
@@ -47,21 +47,24 @@ on its own track (and on its linked audio track) and plays at 100%.
 
 A clip with no room where it stands gets room made for it, so there is still
 only one version of the shot: either every later clip is shifted right to open
-the gap, or the clip itself is moved up a track and trimmed there (3.3).
+the gap, or the clip itself is moved up a track and trimmed there (3.3+).
 
-Anything that can be neither trimmed nor moved falls back to the pre-3.0
-behaviour: a boxed-in clip gets an updated copy on the run's track, and
-otherwise the clip is deleted and re-appended. A rebuild restores its name, clip colour, flags, enabled state
-and markers, but NOT ITS GRADE OR FUSION COMPS — there is no API to read a
-grade back out. Clips carrying that work are skipped by default on that path,
-and dry run exists because Resolve's undo stack is not scriptable.
+Anything that can be neither trimmed nor moved falls back to an update copy
+(preserving name, colour, flags, markers, and copying grades via CopyGrades)
+or an in-place rebuild when there is room. Clips carrying grades, extra colour
+versions, or Fusion comps that would be destroyed are skipped by default, and
+dry run exists because Resolve's undo stack is not scriptable.
 """
 
 from __future__ import annotations
 
+import contextlib
+import csv
+import io
 import json
 import math
 import os
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -72,7 +75,9 @@ from typing import Optional
 # Keep in step with the "Version:" line in the module docstring above — the repo
 # convention is that the docstring is authoritative, this is what gets recorded
 # into the manifest so an old timeline says which build last touched it.
-TOOL_VERSION = "3.3"
+TOOL_VERSION = "3.4"
+PREFS_KEY = "ResolveConformTools.GenAllClipsPRO.prefs"
+DEFAULT_PULL_HANDLES = 0
 MIN_FRAME_DIFF = 3
 MIN_PERCENT_DIFF = 3.0
 # Above this speed a clip is a whip or a ramp rather than a plain speed change,
@@ -217,6 +222,7 @@ class ClipInfo:
     timeline_endpoint: int = 0
     source_track_index: int = 1
     source_timeline_name: str = ""
+    source_timeline_key: str = ""
     is_reversed: bool = False
     is_retimed: bool = False
     is_frame_hold: bool = False
@@ -297,6 +303,8 @@ class ItemState:
     enabled: Optional[bool] = None
     fusion_comp_count: int = 0
     version_names: list = field(default_factory=list)
+    has_grade: bool = False
+    remote_version_names: list = field(default_factory=list)
     linked_item_count: int = 0
     track_index: int = 1
     record_start: int = 0
@@ -342,34 +350,23 @@ def export_timeline_to_xml(timeline) -> Optional[str]:
 
 
 def parse_time_remap_keyframes(clip_element: ET.Element) -> list[RetimeKeyframe]:
-    """Extract Time Remap keyframes from a <clipitem> element.
-
-    Looks for <effect><name>Time Remap</name> with <parameter> containing
-    <keyframe> entries with <when> and <value>. Resolve puts them under the
-    "graphdict" parameter.
-
-    Values are FRACTIONAL and must be parsed as floats. Measured on 21.0.4.5,
-    a hand-authored speed ramp exports as:
-
-        when=0     value=0
-        when=2226  value=7781.12
-        when=5094  value=3819.31
-        when=7009  value=8750.2
-        when=9264  value=3122.6
-
-    int("7781.12") raises ValueError, and the except below used to swallow it,
-    so every keyframe but an all-integer one was silently dropped. That left
-    most curves looking like a single keyframe: compute_source_range_from_
-    keyframes() then saw fewer than three and never reported a speed ramp, so
-    the XML pass reported nothing and expanded nothing. Rounding to whole
-    frames is right — a source frame is what gets pulled.
-    """
+    """Extract Time Remap graphdict keyframes from a <clipitem> element."""
     keyframes = []
     for effect in clip_element.findall(".//effect"):
         name_el = effect.find("name")
         if name_el is None or name_el.text != "Time Remap":
             continue
-        for param in effect.findall("parameter"):
+        params = effect.findall("parameter")
+        graph_params = []
+        for param in params:
+            pid = param.findtext("parameterid") or ""
+            if pid.strip().lower() == "graphdict":
+                graph_params.append(param)
+        if not graph_params:
+            with_kfs = [p for p in params if p.findall("keyframe")]
+            if len(with_kfs) == 1:
+                graph_params = with_kfs
+        for param in graph_params:
             for kf in param.findall("keyframe"):
                 when_el = kf.find("when")
                 value_el = kf.find("value")
@@ -434,7 +431,8 @@ def compute_source_range_from_keyframes(
     else:
         low, high = min(when_start, when_end), max(when_start, when_end)
         values = [curve_value_at(keyframes, low), curve_value_at(keyframes, high)]
-        scoped = [kf for kf in keyframes if low < kf.when < high]
+        scoped = sorted([kf for kf in keyframes if low < kf.when < high],
+                        key=lambda kf: kf.when)
         values.extend(kf.value for kf in scoped)
         # Endpoints act as the segment bounds for the linearity test below.
         scoped = ([RetimeKeyframe(when=low, value=round(values[0]))]
@@ -476,7 +474,14 @@ def build_xml_clip_lookup(xml_path: str) -> dict[str, list[dict]]:
         print(f"  Warning: XML parse error: {e}")
         return lookup
 
-    for clip_item in root.iter("clipitem"):
+    video_tracks = root.findall(".//media/video/track")
+    if video_tracks:
+        clip_elements = [ci for tr in video_tracks for ci in tr.findall("clipitem")]
+    else:
+        audio_ids = {id(ci) for au in root.findall(".//media/audio") for ci in au.iter("clipitem")}
+        clip_elements = [ci for ci in root.iter("clipitem") if id(ci) not in audio_ids]
+
+    for clip_item in clip_elements:
         keyframes = parse_time_remap_keyframes(clip_item)
         if not keyframes:
             continue
@@ -495,17 +500,14 @@ def build_xml_clip_lookup(xml_path: str) -> dict[str, list[dict]]:
         if not clip_name:
             continue
 
-        # <in>/<out> are this instance's window into the clip's retime curve,
-        # in the same frame domain as the keyframes' <when>. Without them the
-        # range below is the whole media (see compute_source_range_from_
-        # keyframes) and every expansion it proposes is refused by the growth
-        # cap, which is why the XML pass used to change nothing.
         when_start = when_end = None
         try:
             in_el, out_el = clip_item.find("in"), clip_item.find("out")
             if in_el is not None and out_el is not None:
-                when_start = int(round(float(in_el.text)))
-                when_end = int(round(float(out_el.text)))
+                w_in = int(round(float(in_el.text)))
+                w_out = int(round(float(out_el.text)))
+                if w_in >= 0 and w_out >= 0:
+                    when_start, when_end = w_in, w_out
         except (TypeError, ValueError):
             when_start = when_end = None
 
@@ -678,19 +680,8 @@ def merge_all_overlapping(clip_infos: list[ClipInfo], threshold: int) -> list[Cl
 def clip_identity_key(media_pool_item, merge_by_source_file: bool) -> Optional[str]:
     """Bucket identity for a MediaPoolItem.
 
-    - merge_by_source_file=True: key by File Path so two MediaPoolItems pointing
-      at the same source file (the dual-import scenario from round-tripped
-      conform timelines) land in the same bucket and get merged. Falls back to
-      the MediaId when File Path is empty.
-    - merge_by_source_file=False: key by MediaId (legacy behaviour).
-
-    Returns None when neither is available; the caller skips the clip.
-
-    Both the collection pass and the update pass's timeline scan go through this
-    so a clip already on an All Clips timeline is recognised as the same shot the
-    collector just produced. Any track suffix (preserve-track-layout mode) is the
-    caller's business: an output-timeline track has no relationship to a source
-    track and must never enter the identity.
+    Normalizes Windows drive / UNC file paths (slashes + case) while leaving
+    POSIX paths case-sensitive so cross-platform test inputs behave identically.
     """
     media_id = None
     try:
@@ -704,32 +695,57 @@ def clip_identity_key(media_pool_item, merge_by_source_file: bool) -> Optional[s
         except Exception:
             file_path = ""
         if file_path:
-            return f"FP:{file_path}"
+            fp = str(file_path).strip().replace("\\", "/")
+            is_unc = fp.startswith("//")
+            while "//" in fp[2:] if is_unc else "//" in fp:
+                if is_unc:
+                    fp = "//" + fp[2:].replace("//", "/")
+                else:
+                    fp = fp.replace("//", "/")
+            if is_unc or (len(fp) >= 2 and fp[1] == ":" and fp[0].isalpha()):
+                fp = fp.lower()
+            return f"FP:{fp}"
 
     return media_id or None
+
+
+def _media_bounds(media_item) -> tuple[int, Optional[int]]:
+    """Return inclusive (media_start, media_end) from GetClipProperty."""
+    media_start = 0
+    media_end = None
+    if media_item is None:
+        return media_start, media_end
+    try:
+        raw_start = media_item.GetClipProperty("Start")
+        if raw_start not in (None, ""):
+            media_start = int(raw_start)
+    except (TypeError, ValueError, Exception):
+        media_start = 0
+    try:
+        raw_end = media_item.GetClipProperty("End")
+        if raw_end not in (None, ""):
+            media_end = int(raw_end)
+    except (TypeError, ValueError, Exception):
+        media_end = None
+    return media_start, media_end
 
 
 # ---------------------------------------------------------------------------
 # Duplicate Detection & Marking
 # ---------------------------------------------------------------------------
 
-def find_duplicate_groups(all_clip_infos: list[ClipInfo]) -> int:
-    """Identify duplicate ClipInfo groups (same media pool item, 2+ entries
-    after merging) and stamp duplicate_set_index / duplicate_position /
-    duplicate_set_size onto each member. Returns the number of duplicate sets.
-    """
-    by_mid: dict[str, list[ClipInfo]] = {}
+def find_duplicate_groups(all_clip_infos: list[ClipInfo],
+                          merge_by_source_file: bool = True) -> int:
+    """Identify duplicate ClipInfo groups (same identity key, 2+ entries after merging)."""
+    by_key: dict[str, list[ClipInfo]] = {}
     for ci in all_clip_infos:
-        try:
-            mid = ci.media_pool_item.GetMediaId()
-        except Exception:
-            mid = None
-        if not mid:
+        key = clip_identity_key(ci.media_pool_item, merge_by_source_file)
+        if not key:
             continue
-        by_mid.setdefault(mid, []).append(ci)
+        by_key.setdefault(key, []).append(ci)
 
     set_index = 0
-    for group in by_mid.values():
+    for group in by_key.values():
         if len(group) < 2:
             continue
         group.sort(key=lambda c: (c.timeline_inpoint, c.source_track_index))
@@ -901,21 +917,17 @@ def is_clip_retimed(clip: TimelineClipData) -> tuple[bool, Optional[float], bool
         print(f"Warning: Could not calculate durations for clip: {clip.name}")
         return check_retime_properties(clip)
 
-    # Guard against division by zero (frame holds have sourceDuration of 0 or 1)
-    if source_duration <= 0:
+    # Guard against division by zero (true frame hold has sourceDuration == 0; reversed is negative)
+    if source_duration == 0:
         print(f"Warning: Source duration is {source_duration} for clip: {clip.name} (likely frame hold)")
         return (True, 0.0, False)
     if timeline_duration <= 0:
         print(f"Warning: Timeline duration is {timeline_duration} for clip: {clip.name}")
         return check_retime_properties(clip)
 
-    # Calculate differences. Speed is source frames over timeline frames, which
-    # is the convention Resolve's own "Speed" clip property uses and therefore
-    # what check_retime_properties() returns from the other detection path: a
-    # clip at 50% occupies twice as many timeline frames as it has source
-    # frames. Dividing the other way round reported that clip as 200%.
-    frame_diff = abs(timeline_duration - source_duration)
-    retime_percentage = (source_duration / timeline_duration) * 100
+    abs_source = abs(source_duration)
+    frame_diff = abs(timeline_duration - abs_source)
+    retime_percentage = (abs_source / timeline_duration) * 100
     percent_diff = abs(retime_percentage - 100)
 
     if frame_diff > MIN_FRAME_DIFF and percent_diff > MIN_PERCENT_DIFF:
@@ -1003,16 +1015,11 @@ def build_settings_record(*, connection_threshold, merge_by_source_file,
                           video_only, allow_disabled_clips, use_xml_retime,
                           import_clip_names, mark_duplicates,
                           mark_retimed_clips,
-                          preserve_track_layout=False) -> dict:
-    """The generation settings a manifest records.
-
-    One shape for both workflows: create stamps what it built with, update
-    compares against it and warns about the ones that reshape merged ranges.
-    They have to agree key for key or every first update would report settings
-    that "changed" only because the two lists were written separately.
-    """
+                          preserve_track_layout=False,
+                          pull_handles=0) -> dict:
+    """The generation settings a manifest records."""
     return {
-        "connection_threshold": connection_threshold,
+        "connection_threshold": max(0, int(connection_threshold)),
         "merge_by_source_file": merge_by_source_file,
         "video_only": video_only,
         "allow_disabled_clips": allow_disabled_clips,
@@ -1021,6 +1028,7 @@ def build_settings_record(*, connection_threshold, merge_by_source_file,
         "mark_duplicates": mark_duplicates,
         "mark_retimed_clips": mark_retimed_clips,
         "preserve_track_layout": preserve_track_layout,
+        "pull_handles": max(0, int(pull_handles or 0)),
     }
 
 
@@ -1185,16 +1193,10 @@ def find_manifest_marker_frame(markers: dict) -> Optional[int]:
 
 
 def read_manifest(timeline) -> tuple:
-    """Read the manifest off a timeline. Returns (manifest, source).
-
-    source is "metadata", "marker" or "none". Both stores are written on every
-    update; whichever answers first wins. Third-party metadata is the primary
-    because it is invisible. It was verified to round-trip on a timeline's
-    MediaPoolItem on 21.0.4.5 — which was not a given, since third-party metadata
-    is a camera/sidecar concept and a timeline has no media file — but survival
-    across a project save and reload has not been checked, and the visible marker
-    is the badge that tells a human this timeline is managed. Keep both.
+    """Read the manifest off a timeline. Returns (manifest, source) where source is
+    "metadata", "marker", or "none", preferring the fresher run_counter/timestamp.
     """
+    meta_manifest = None
     getter = getattr(timeline, "GetMediaPoolItem", None)
     if callable(getter):
         try:
@@ -1208,17 +1210,26 @@ def read_manifest(timeline) -> tuple:
                     raw = reader(MANIFEST_KEY)
                 except Exception:
                     raw = None
-                manifest = decode_manifest(raw)
-                if manifest is not None:
-                    return manifest, "metadata"
+                meta_manifest = decode_manifest(raw)
 
+    marker_manifest = None
     markers = normalised_markers(timeline)
     frame = find_manifest_marker_frame(markers)
     if frame is not None:
-        manifest = decode_manifest((markers[frame] or {}).get("customData"))
-        if manifest is not None:
-            return manifest, "marker"
+        marker_manifest = decode_manifest((markers[frame] or {}).get("customData"))
 
+    if meta_manifest is not None and marker_manifest is not None:
+        meta_key = (int(meta_manifest.get("run_counter") or 0),
+                    str(meta_manifest.get("last_run_utc") or ""))
+        mark_key = (int(marker_manifest.get("run_counter") or 0),
+                    str(marker_manifest.get("last_run_utc") or ""))
+        if mark_key > meta_key:
+            return marker_manifest, "marker"
+        return meta_manifest, "metadata"
+    if meta_manifest is not None:
+        return meta_manifest, "metadata"
+    if marker_manifest is not None:
+        return marker_manifest, "marker"
     return None, "none"
 
 
@@ -1243,12 +1254,6 @@ def write_manifest(timeline, manifest: dict) -> dict:
 
     markers = normalised_markers(timeline)
     existing = find_manifest_marker_frame(markers)
-    if existing is not None:
-        try:
-            timeline.DeleteMarkerAtFrame(existing)
-        except Exception:
-            pass
-        markers.pop(existing, None)
 
     trimmed = trim_manifest_for_marker(manifest)
     dropped = len(manifest.get("runs") or []) - len(trimmed.get("runs") or [])
@@ -1256,23 +1261,70 @@ def write_manifest(timeline, manifest: dict) -> dict:
         print(f"  NOTE: manifest marker trimmed by {dropped} old run record(s) "
               f"to stay under {MANIFEST_MARKER_MAX_CHARS} characters.")
 
-    frame = existing if existing is not None else first_free_frame(markers, 0, lower=0)
-    if frame < 0:
-        print("  WARNING: no free frame for the manifest marker.")
-        return result
-
     note = (f"Managed by Generate All Clips Timeline PRO.\n"
-            f"Run {manifest.get('run_counter', 0)} · "
+            f"Run {manifest.get('run_counter', 0)} - "
             f"{manifest.get('last_run_utc', '')}\n"
             f"Sources: "
             + ", ".join(s.get("name", "?") for s in manifest.get("sources") or []))
-    try:
-        result["marker"] = bool(timeline.AddMarker(
-            frame, MANIFEST_MARKER_COLOR, MANIFEST_MARKER_NAME, note, 1,
-            MANIFEST_MARKER_PREFIX + encode_manifest(trimmed),
-        ))
-    except Exception:
-        result["marker"] = False
+    payload_str = MANIFEST_MARKER_PREFIX + encode_manifest(trimmed)
+
+    # Write-before-delete on a temporary free frame (or direct write if no old marker),
+    # then relocate back to existing frame 0 if needed so an AddMarker failure never
+    # wipes out the old badge.
+    marker_added = False
+    if existing is None:
+        frame = first_free_frame(markers, 0, lower=0)
+        if frame < 0:
+            print("  WARNING: no free frame for the manifest marker.")
+            return result
+        try:
+            marker_added = bool(timeline.AddMarker(
+                frame, MANIFEST_MARKER_COLOR, MANIFEST_MARKER_NAME,
+                note, 1, payload_str,
+            ))
+        except Exception:
+            marker_added = False
+    else:
+        staging = first_free_frame(markers, existing + 1, lower=0)
+        if staging >= 0:
+            try:
+                staged_ok = bool(timeline.AddMarker(
+                    staging, MANIFEST_MARKER_COLOR, MANIFEST_MARKER_NAME,
+                    note, 1, payload_str,
+                ))
+            except Exception:
+                staged_ok = False
+            if staged_ok:
+                try:
+                    timeline.DeleteMarkerAtFrame(existing)
+                except Exception:
+                    pass
+                try:
+                    moved_ok = bool(timeline.AddMarker(
+                        existing, MANIFEST_MARKER_COLOR, MANIFEST_MARKER_NAME,
+                        note, 1, payload_str,
+                    ))
+                except Exception:
+                    moved_ok = False
+                if moved_ok:
+                    try:
+                        timeline.DeleteMarkerAtFrame(staging)
+                    except Exception:
+                        pass
+                marker_added = True
+        if not marker_added:
+            try:
+                timeline.DeleteMarkerAtFrame(existing)
+            except Exception:
+                pass
+            try:
+                marker_added = bool(timeline.AddMarker(
+                    existing, MANIFEST_MARKER_COLOR, MANIFEST_MARKER_NAME,
+                    note, 1, payload_str,
+                ))
+            except Exception:
+                marker_added = False
+    result["marker"] = marker_added
 
     if not result["metadata"] and not result["marker"]:
         print("  WARNING: could not persist the manifest — this timeline will "
@@ -1285,12 +1337,9 @@ def write_manifest(timeline, manifest: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 def resolve_source_timelines(media_pool, selection_method: str,
-                             project_timelines: dict, progress_cb=None) -> list:
-    """Resolve the user's Media Pool selection into [(name, Timeline), ...].
-
-    Non-timeline items are reported and skipped. Returns an empty list when
-    nothing usable was selected — the caller decides what to say about that.
-    """
+                             project_timelines: dict, progress_cb=None,
+                             skip_managed: bool = False) -> list:
+    """Resolve the user's Media Pool selection into [(name, Timeline), ...]."""
 
     def _p(stage: str, current: int = 0, total: int = 0) -> None:
         if progress_cb is not None:
@@ -1326,7 +1375,6 @@ def resolve_source_timelines(media_pool, selection_method: str,
         if media_pool_item is None:
             continue
 
-        # Check if it's a timeline
         clip_type = ""
         try:
             clip_type = media_pool_item.GetClipProperty("Type")
@@ -1343,15 +1391,18 @@ def resolve_source_timelines(media_pool, selection_method: str,
         _p(f"Resolving: {timeline_name} ({sel_idx}/{total_selected})",
            sel_idx, total_selected)
 
-        # Ask the item for its own timeline (Resolve 21.0.4+). The name lookup
-        # silently picks the wrong timeline when two timelines in the project share
-        # a name, which Resolve permits across different bins.
         curr_timeline = get_timeline_for_media_pool_item(media_pool_item)
         if curr_timeline is None:
             curr_timeline = project_timelines.get(timeline_name)
         if not curr_timeline:
             print(f"Timeline not found in project: {timeline_name}")
             continue
+
+        if skip_managed and selection_method == "Current Bin":
+            existing_manifest, _src = read_manifest(curr_timeline)
+            if existing_manifest is not None:
+                print(f"  Skipping managed All Clips timeline in Current Bin mode: '{timeline_name}'")
+                continue
 
         resolved.append((timeline_name, curr_timeline))
 
@@ -1361,6 +1412,31 @@ def resolve_source_timelines(media_pool, selection_method: str,
 # ---------------------------------------------------------------------------
 # Clip Collection
 # ---------------------------------------------------------------------------
+
+def _same_timeline(a, b) -> bool:
+    """True if two Resolve Timeline handles refer to the same timeline."""
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+    for obj in (a, b):
+        if getattr(obj, "GetUniqueId", None) is None:
+            break
+    else:
+        try:
+            uid_a = a.GetUniqueId() or ""
+            uid_b = b.GetUniqueId() or ""
+            if uid_a and uid_b:
+                return uid_a == uid_b
+        except Exception:
+            pass
+    try:
+        name_a = a.GetName() or ""
+        name_b = b.GetName() or ""
+        return bool(name_a and name_a == name_b)
+    except Exception:
+        return False
+
 
 def collect_desired_clips(
     source_timelines: list,
@@ -1374,350 +1450,376 @@ def collect_desired_clips(
     preserve_track_layout: bool,
     merge_by_source_file: bool,
     sorting_method: str,
+    pull_handles: int = 0,
+    project=None,
     progress_cb=None,
 ) -> tuple:
-    """Walk the source timelines and produce the desired clip set.
+    """Walk the source timelines and produce the desired clip set."""
 
-    Returns (all_clip_infos, timeline_block_markers, duplicate_set_count).
-
-    This is the whole "what belongs on the output timeline" computation: track
-    walk, retime and XML analysis, identity bucketing, overlap merging, the
-    optional per-source-timeline layout, duplicate stamping and sorting. The
-    create and update workflows both run it and differ only in what they do with
-    the result.
-    """
+    connection_threshold = max(0, int(connection_threshold))
+    handles_amt = max(0, int(pull_handles or 0))
 
     def _p(stage: str, current: int = 0, total: int = 0) -> None:
         if progress_cb is not None:
             progress_cb(stage, current, total)
 
-    # Collect clips from all selected timelines
     clips: dict[str, list[ClipInfo]] = {}
     total_selected = len(source_timelines)
     _p("Reading clips...", 0, total_selected)
 
-    for sel_idx, (timeline_name, curr_timeline) in enumerate(source_timelines, start=1):
-        print(f"Processing timeline: {timeline_name}")
-        _p(f"Reading: {timeline_name} ({sel_idx}/{total_selected})",
-           sel_idx, total_selected)
+    orig_timeline = None
+    switched_timeline = False
+    if project is not None and not allow_disabled_clips:
+        try:
+            orig_timeline = project.GetCurrentTimeline()
+        except Exception:
+            orig_timeline = None
 
-        # XML retime analysis for this timeline
-        xml_lookup = {}
-        xml_temp_path = None
-        if use_xml_retime:
-            xml_temp_path = export_timeline_to_xml(curr_timeline)
-            if xml_temp_path:
-                xml_lookup = build_xml_clip_lookup(xml_temp_path)
-                print(f"  XML lookup built with {len(xml_lookup)} clip entries")
+    try:
+        for sel_idx, (timeline_name, curr_timeline) in enumerate(source_timelines, start=1):
+            print(f"Processing timeline: {timeline_name}")
+            _p(f"Reading: {timeline_name} ({sel_idx}/{total_selected})",
+               sel_idx, total_selected)
 
-        # Walk video tracks
-        num_tracks = curr_timeline.GetTrackCount("video")
-        for track_idx in range(1, num_tracks + 1):
-            track_items = curr_timeline.GetItemListInTrack("video", track_idx)
-            if not track_items:
-                print(f"No items in track {track_idx}")
-                continue
-            transitions = track_transitions(track_items)
-            if transitions:
-                print(f"  Track {track_idx}: {len(transitions)} transition(s); "
-                      f"their handles are added to the shots they join")
-
-            for item_index, track_item in enumerate(track_items):
-                if track_item is None:
-                    print(f"Track item #{item_index + 1} is nil")
-                    continue
-                if is_transition_item(track_item):
-                    continue
-
-                # Get name
-                item_name = "Unknown"
+            tl_uid = ""
+            _ug = getattr(curr_timeline, "GetUniqueId", None)
+            if callable(_ug):
                 try:
-                    item_name = track_item.GetName()
+                    tl_uid = _ug() or ""
                 except Exception:
-                    pass
-                print(f"Processing item #{item_index + 1}: {item_name}")
+                    tl_uid = ""
+            tl_key = tl_uid or f"idx:{sel_idx}"
 
-                # Check enabled state
-                is_enabled = True
-                try:
-                    is_enabled = track_item.GetClipEnabled()
-                except Exception:
-                    pass
+            xml_lookup = {}
+            xml_temp_path = None
+            try:
+                if use_xml_retime:
+                    xml_temp_path = export_timeline_to_xml(curr_timeline)
+                    if xml_temp_path:
+                        xml_lookup = build_xml_clip_lookup(xml_temp_path)
+                        print(f"  XML lookup built with {len(xml_lookup)} clip entries")
 
-                if not allow_disabled_clips and not is_enabled:
-                    print(f"  Skipping disabled clip: {item_name}")
-                    continue
-
-                # Get media pool item and media ID
-                try:
-                    media_item = track_item.GetMediaPoolItem()
-                except Exception:
-                    media_item = None
-                if not media_item:
-                    print(f"  Could not retrieve media item for clip: {item_name}")
-                    continue
-
-                try:
-                    media_id = media_item.GetMediaId()
-                except Exception:
-                    media_id = None
-                if not media_id:
-                    print(f"  Could not retrieve media ID for clip: {item_name}")
-                    continue
-
-                # Get raw source frames
-                try:
-                    raw_start = track_item.GetSourceStartFrame()
-                    raw_end = track_item.GetSourceEndFrame()
-                except Exception:
-                    print(f"  Could not retrieve frame range for clip: {item_name}")
-                    continue
-
-                if raw_start is None or raw_end is None:
-                    print(f"  Could not retrieve frame range for clip: {item_name}")
-                    continue
-
-                # Detect frame hold
-                raw_source_duration = abs(raw_end - raw_start)
-                is_frame_hold = raw_source_duration <= 1
-
-                if is_frame_hold:
-                    print(f"  FOUND FRAME HOLD CLIP: {item_name}")
-                    print(f"  Source frames (raw): {raw_start} to {raw_end}")
-
-                # Detect reversed
-                is_reversed = raw_start > raw_end
-
-                if is_reversed:
-                    print(f"  FOUND REVERSED CLIP: {item_name}")
-                    print(f"  Source frames (raw): {raw_start} to {raw_end}")
-
-                # Normalize: always start <= end
-                norm_start = min(raw_start, raw_end)
-                norm_end = max(raw_start, raw_end)
-
-                # GetSourceEndFrame() is inclusive on a clip a human cut, but a
-                # clip AppendToTimeline placed can echo back the EXCLUSIVE
-                # endFrame instead (21.0.4.5 always; 21.2.0.6 when a recordFrame
-                # was given). Same rule as scan_timeline_placements(): an exact
-                # one-frame overhang over the duration is that form. Frame holds
-                # and reversed clips are left alone, and a retime has a duration
-                # unrelated to its source span, so it never matches by accident
-                # beyond the 1-frame case the retime thresholds ignore anyway.
-                if not is_frame_hold and not is_reversed:
+                # Measured on DaVinci Resolve 21.2.0.6: GetIsTrackEnabled()
+                # returns False for every track on any timeline that is not
+                # currently active in the project. Activate non-current source
+                # timelines while reading track state and restore afterward.
+                can_query_track_enabled = True
+                if not allow_disabled_clips and project is not None:
                     try:
-                        item_duration = int(track_item.GetDuration())
+                        cur_tl = project.GetCurrentTimeline()
                     except Exception:
-                        item_duration = None
-                    if (item_duration is not None
-                            and norm_end - norm_start + 1 - item_duration == 1):
-                        norm_end -= 1
-
-                # GetSourceEndFrame() on a source clip is the inclusive last
-                # frame, so norm_end is inclusive and passes through unchanged.
-                # AppendToTimeline.endFrame is EXCLUSIVE, which is not the same
-                # convention — sanitize_for_api() does that conversion, once, at
-                # the point of the API call. (is_frame_hold is still used
-                # downstream for marker text.)
-
-                # Capture the raw API-reported range BEFORE any XML expansion
-                # or merging — used by the Range Audit at the end of the run.
-                api_source_start = norm_start
-                api_source_end = norm_end
-
-                # Retime detection
-                is_retimed = False
-                is_non_linear = False
-                retime_pct = None
-                xml_min = None
-                xml_max = None
-
-                if is_frame_hold:
-                    is_retimed = True
-                    retime_pct = 0.0
-                    print(f"  Frame hold marked as retimed (0% speed)")
-                elif mark_retimed_clips:
-                    temp_clip = TimelineClipData(
-                        clip=track_item,
-                        media_pool_item=media_item,
-                        name=item_name,
-                        start_frame=track_item.GetStart(),
-                        track_index=track_idx,
-                    )
-                    is_retimed, retime_pct, is_non_linear = is_clip_retimed(temp_clip)
-                    if is_retimed:
-                        print(f"  FOUND RETIMED CLIP: {item_name}")
-                        if retime_pct is not None:
-                            print(f"  Speed: {retime_pct}%")
-                        if is_non_linear:
-                            print(f"  Non-linear retime (speed curve) detected")
-
-                # XML override if available
-                if use_xml_retime and xml_lookup:
-                    xml_data = match_xml_retime_to_clip(
-                        item_name, norm_start, norm_end, xml_lookup,
-                    )
-                    if xml_data:
-                        xml_min = xml_data["source_min"]
-                        xml_max = xml_data["source_max"]
-                        is_non_lin = xml_data["is_non_linear"]
-                        print(f"  XML matched: keyframe range {xml_min}-{xml_max}, "
-                              f"non_linear={is_non_lin}")
-                        if is_non_lin:
-                            is_non_linear = True
-                            is_retimed = True
-                        # Union with the API range, for every clip the XML
-                        # matched rather than only the ones that read as
-                        # non-linear. The range is now scoped to this instance's
-                        # own window into the curve, so it agrees with the API
-                        # to within a frame or two on an ordinary retime and
-                        # only widens where the curve genuinely reaches further.
-                        #
-                        # Widening is the safe direction: surplus frames are
-                        # handle, missing frames break a pull. Gating this on
-                        # is_non_linear meant a ramp Resolve exports with two
-                        # keyframes -- most of them -- was never checked at all.
-                        if not is_frame_hold:
-                            proposed_start = min(norm_start, xml_min)
-                            proposed_end = max(norm_end, xml_max)
-                            old_duration = max(1, norm_end - norm_start + 1)
-                            new_duration = max(1, proposed_end - proposed_start + 1)
-                            growth = new_duration / old_duration
-                            if (proposed_start, proposed_end) == (norm_start, norm_end):
-                                pass  # XML didn't actually expand
-                            elif growth > XML_EXPANSION_MAX_GROWTH:
-                                print(f"  XML EXPANSION SKIPPED: would grow "
-                                      f"{old_duration}f -> {new_duration}f "
-                                      f"({growth:.1f}x, cap is "
-                                      f"{XML_EXPANSION_MAX_GROWTH:.0f}x). "
-                                      f"Keeping API range {norm_start}-{norm_end}.")
+                        cur_tl = None
+                    if not _same_timeline(cur_tl, curr_timeline):
+                        try:
+                            if project.SetCurrentTimeline(curr_timeline):
+                                switched_timeline = True
                             else:
-                                added = new_duration - old_duration
-                                print(f"  XML EXPANDED range: "
-                                      f"{norm_start}-{norm_end} ({old_duration}f) -> "
-                                      f"{proposed_start}-{proposed_end} "
-                                      f"({new_duration}f, +{added}f, {growth:.2f}x)")
-                                norm_start = proposed_start
-                                norm_end = proposed_end
+                                can_query_track_enabled = False
+                        except Exception:
+                            can_query_track_enabled = False
 
-                # Transition handles: the frames a dissolve on either cut needs
-                # beyond it. A reversed clip's head lies at its higher source
-                # frames, so the two ends swap. A frame hold needs nothing.
-                if transitions and not is_frame_hold:
-                    try:
-                        rec_start = int(track_item.GetStart())
-                        rec_end = rec_start + int(track_item.GetDuration())
-                    except Exception:
-                        rec_start = rec_end = None
-                    if rec_start is not None:
-                        head_rec, tail_rec = transition_handle_need(
-                            rec_start, rec_end, transitions)
-                        if head_rec or tail_rec:
-                            speed = item_speed_percent(track_item)
-                            if speed is None:
-                                speed = retime_pct if (is_retimed and retime_pct) else 100.0
-                            head_src = record_to_source_frames(head_rec, speed)
-                            tail_src = record_to_source_frames(tail_rec, speed)
-                            before = (norm_start, norm_end)
-                            if is_reversed:
-                                wanted = (norm_start - tail_src, norm_end + head_src)
-                            else:
-                                wanted = (norm_start - head_src, norm_end + tail_src)
-                            norm_start = max(0, wanted[0])
-                            norm_end = wanted[1]
+                num_tracks = curr_timeline.GetTrackCount("video")
+                for track_idx in range(1, num_tracks + 1):
+                    if not allow_disabled_clips and can_query_track_enabled:
+                        track_enabled = True
+                        _te = getattr(curr_timeline, "GetIsTrackEnabled", None)
+                        if callable(_te):
                             try:
-                                raw_media_end = media_item.GetClipProperty("End")
-                                media_end = (int(raw_media_end)
-                                             if raw_media_end not in (None, "") else None)
-                            except (TypeError, ValueError, Exception):
-                                media_end = None
+                                if _te("video", track_idx) is False:
+                                    track_enabled = False
+                            except Exception:
+                                pass
+                        if not track_enabled:
+                            print(f"  Skipping disabled video track {track_idx}")
+                            continue
+
+                    track_items = curr_timeline.GetItemListInTrack("video", track_idx)
+                    if not track_items:
+                        print(f"No items in track {track_idx}")
+                        continue
+                    transitions = track_transitions(track_items)
+                    if transitions:
+                        print(f"  Track {track_idx}: {len(transitions)} transition(s); "
+                              f"their handles are added to the shots they join")
+
+                    for item_index, track_item in enumerate(track_items):
+                        if track_item is None:
+                            print(f"Track item #{item_index + 1} is nil")
+                            continue
+                        if is_transition_item(track_item):
+                            continue
+
+                        item_name = "Unknown"
+                        try:
+                            item_name = track_item.GetName()
+                        except Exception:
+                            pass
+                        print(f"Processing item #{item_index + 1}: {item_name}")
+
+                        is_enabled = True
+                        try:
+                            is_enabled = track_item.GetClipEnabled()
+                        except Exception:
+                            pass
+
+                        if not allow_disabled_clips and not is_enabled:
+                            print(f"  Skipping disabled clip: {item_name}")
+                            continue
+
+                        try:
+                            media_item = track_item.GetMediaPoolItem()
+                        except Exception:
+                            media_item = None
+                        if not media_item:
+                            print(f"  Could not retrieve media item for clip: {item_name}")
+                            continue
+
+                        try:
+                            media_id = media_item.GetMediaId()
+                        except Exception:
+                            media_id = None
+                        if not media_id:
+                            print(f"  Could not retrieve media ID for clip: {item_name}")
+                            continue
+
+                        try:
+                            raw_start = track_item.GetSourceStartFrame()
+                            raw_end = track_item.GetSourceEndFrame()
+                        except Exception:
+                            print(f"  Could not retrieve frame range for clip: {item_name}")
+                            continue
+
+                        if raw_start is None or raw_end is None:
+                            print(f"  Could not retrieve frame range for clip: {item_name}")
+                            continue
+
+                        media_start, media_end = _media_bounds(media_item)
+                        item_speed = item_speed_percent(track_item)
+                        try:
+                            item_duration = int(track_item.GetDuration())
+                        except Exception:
+                            item_duration = None
+                        try:
+                            clip_type_prop = str(media_item.GetClipProperty("Type") or "")
+                        except Exception:
+                            clip_type_prop = ""
+                        is_still_clip = clip_type_prop.strip().lower() == "still"
+
+                        raw_source_duration = abs(raw_end - raw_start)
+                        if is_still_clip:
+                            is_frame_hold = False
+                        else:
+                            is_frame_hold = (
+                                raw_source_duration == 0
+                                or (item_speed is not None and abs(item_speed) < 0.01)
+                                or (raw_source_duration == 1
+                                    and item_duration is not None and item_duration > 2)
+                            )
+
+                        if is_frame_hold:
+                            print(f"  FOUND FRAME HOLD CLIP: {item_name}")
+                            print(f"  Source frames (raw): {raw_start} to {raw_end}")
+
+                        is_reversed = raw_start > raw_end
+                        if is_reversed:
+                            print(f"  FOUND REVERSED CLIP: {item_name}")
+                            print(f"  Source frames (raw): {raw_start} to {raw_end}")
+
+                        norm_start = min(raw_start, raw_end)
+                        norm_end = max(raw_start, raw_end)
+
+                        if (not is_frame_hold and not is_reversed
+                                and (item_speed is None or abs(item_speed - 100.0) < 0.01)
+                                and item_duration is not None
+                                and norm_end - norm_start + 1 - item_duration == 1):
+                            norm_end -= 1
+
+                        api_source_start = norm_start
+                        api_source_end = norm_end
+
+                        is_retimed = False
+                        is_non_linear = False
+                        retime_pct = None
+                        xml_min = None
+                        xml_max = None
+
+                        if is_frame_hold:
+                            is_retimed = True
+                            retime_pct = 0.0
+                            print(f"  Frame hold marked as retimed (0% speed)")
+                        elif mark_retimed_clips:
+                            temp_clip = TimelineClipData(
+                                clip=track_item,
+                                media_pool_item=media_item,
+                                name=item_name,
+                                start_frame=track_item.GetStart(),
+                                track_index=track_idx,
+                            )
+                            is_retimed, retime_pct, is_non_linear = is_clip_retimed(temp_clip)
+                            if is_retimed:
+                                print(f"  FOUND RETIMED CLIP: {item_name}")
+                                if retime_pct is not None:
+                                    print(f"  Speed: {retime_pct}%")
+                                if is_non_linear:
+                                    print(f"  Non-linear retime (speed curve) detected")
+
+                        if use_xml_retime and xml_lookup:
+                            xml_data = match_xml_retime_to_clip(
+                                item_name, norm_start, norm_end, xml_lookup,
+                            )
+                            if xml_data:
+                                xml_min = xml_data["source_min"]
+                                xml_max = xml_data["source_max"]
+                                is_non_lin = xml_data["is_non_linear"]
+                                print(f"  XML matched: keyframe range {xml_min}-{xml_max}, "
+                                      f"non_linear={is_non_lin}")
+                                if is_non_lin:
+                                    is_non_linear = True
+                                    is_retimed = True
+                                if not is_frame_hold:
+                                    proposed_start = max(media_start, min(norm_start, xml_min))
+                                    proposed_end = max(norm_end, xml_max)
+                                    if media_end is not None:
+                                        proposed_end = min(proposed_end, media_end)
+                                    proposed_end = max(proposed_end, proposed_start)
+                                    old_duration = max(1, norm_end - norm_start + 1)
+                                    new_duration = max(1, proposed_end - proposed_start + 1)
+                                    growth = new_duration / old_duration
+                                    if (proposed_start, proposed_end) == (norm_start, norm_end):
+                                        pass
+                                    elif growth > XML_EXPANSION_MAX_GROWTH:
+                                        print(f"  XML EXPANSION SKIPPED: would grow "
+                                              f"{old_duration}f -> {new_duration}f "
+                                              f"({growth:.1f}x, cap is "
+                                              f"{XML_EXPANSION_MAX_GROWTH:.0f}x). "
+                                              f"Keeping API range {norm_start}-{norm_end}.")
+                                    else:
+                                        added = new_duration - old_duration
+                                        print(f"  XML EXPANDED range: "
+                                              f"{norm_start}-{norm_end} ({old_duration}f) -> "
+                                              f"{proposed_start}-{proposed_end} "
+                                              f"({new_duration}f, +{added}f, {growth:.2f}x)")
+                                        norm_start = proposed_start
+                                        norm_end = proposed_end
+
+                        if transitions and not is_frame_hold:
+                            try:
+                                rec_start = int(track_item.GetStart())
+                                rec_end = rec_start + int(track_item.GetDuration())
+                            except Exception:
+                                rec_start = rec_end = None
+                            if rec_start is not None:
+                                head_rec, tail_rec = transition_handle_need(
+                                    rec_start, rec_end, transitions)
+                                if head_rec or tail_rec:
+                                    speed = item_speed
+                                    if speed is None:
+                                        speed = retime_pct if (is_retimed and retime_pct) else 100.0
+                                    head_src = record_to_source_frames(head_rec, speed)
+                                    tail_src = record_to_source_frames(tail_rec, speed)
+                                    before = (norm_start, norm_end)
+                                    if is_reversed:
+                                        wanted = (norm_start - tail_src, norm_end + head_src)
+                                    else:
+                                        wanted = (norm_start - head_src, norm_end + tail_src)
+                                    norm_start = max(media_start, wanted[0])
+                                    norm_end = wanted[1]
+                                    if media_end is not None:
+                                        norm_end = min(norm_end, media_end)
+                                    norm_end = max(norm_end, norm_start)
+                                    note = ""
+                                    if (norm_start, norm_end) != wanted:
+                                        note = (" (clamped at the media's edge - the "
+                                                "transition will be short of frames)")
+                                    print(f"  TRANSITION HANDLES: head +{head_rec}f, "
+                                          f"tail +{tail_rec}f on the timeline -> source "
+                                          f"{before[0]}-{before[1]} -> "
+                                          f"{norm_start}-{norm_end}{note}")
+
+                        if handles_amt > 0 and not is_frame_hold and not is_still_clip:
+                            norm_start = max(media_start, norm_start - handles_amt)
+                            norm_end = norm_end + handles_amt
                             if media_end is not None:
                                 norm_end = min(norm_end, media_end)
-                            note = ""
-                            if (norm_start, norm_end) != wanted:
-                                note = (" (clamped at the media's edge - the "
-                                        "transition will be short of frames)")
-                            print(f"  TRANSITION HANDLES: head +{head_rec}f, "
-                                  f"tail +{tail_rec}f on the timeline -> source "
-                                  f"{before[0]}-{before[1]} -> "
-                                  f"{norm_start}-{norm_end}{note}")
+                            norm_end = max(norm_end, norm_start)
 
-                # Capture source clip name + color version names if option is on
-                source_clip_name: Optional[str] = None
-                version_names_list: list = []
-                current_version_name: Optional[str] = None
-                if import_clip_names:
+                        source_clip_name: Optional[str] = None
+                        version_names_list: list = []
+                        current_version_name: Optional[str] = None
+                        if import_clip_names:
+                            try:
+                                source_clip_name = track_item.GetName()
+                            except Exception:
+                                pass
+                            try:
+                                vlist = track_item.GetVersionNameList(0)
+                                if vlist:
+                                    version_names_list = list(vlist)
+                            except Exception:
+                                pass
+                            try:
+                                try:
+                                    cur_ver = track_item.GetCurrentVersion()
+                                except TypeError:
+                                    cur_ver = track_item.GetCurrentVersion(0)
+                                if isinstance(cur_ver, dict):
+                                    current_version_name = cur_ver.get("versionName")
+                                elif isinstance(cur_ver, str):
+                                    current_version_name = cur_ver
+                            except Exception:
+                                pass
+
+                        try:
+                            track_item_endpoint = track_item.GetEnd()
+                        except Exception:
+                            track_item_endpoint = track_item.GetStart() + 1
+
+                        clip_info = ClipInfo(
+                            media_pool_item=media_item,
+                            start_frame=norm_start,
+                            end_frame=norm_end,
+                            timeline_inpoint=track_item.GetStart(),
+                            timeline_endpoint=track_item_endpoint,
+                            source_track_index=track_idx,
+                            source_timeline_name=timeline_name,
+                            source_timeline_key=tl_key,
+                            is_reversed=is_reversed,
+                            is_retimed=is_retimed,
+                            is_frame_hold=is_frame_hold,
+                            is_non_linear_retime=is_non_linear,
+                            retime_percentage=retime_pct,
+                            xml_source_min=xml_min,
+                            xml_source_max=xml_max,
+                            source_name=source_clip_name,
+                            version_names=version_names_list,
+                            current_version_name=current_version_name,
+                            api_source_start=api_source_start,
+                            api_source_end=api_source_end,
+                        )
+                        identity_key = clip_identity_key(media_item, merge_by_source_file) or media_id
+                        clips_key = (f"{tl_key}|{identity_key}_T{track_idx}"
+                                     if preserve_track_layout else identity_key)
+                        clips.setdefault(clips_key, []).append(clip_info)
+                        print(f"  Added clip to processing list: {item_name} "
+                              f"(Start: {norm_start}, End: {norm_end}, Track: {track_idx})")
+            finally:
+                if xml_temp_path:
                     try:
-                        source_clip_name = track_item.GetName()
-                    except Exception:
+                        os.unlink(xml_temp_path)
+                        print(f"  Cleaned up temp XML: {xml_temp_path}")
+                    except OSError:
                         pass
-                    try:
-                        vlist = track_item.GetVersionNameList(0)
-                        if vlist:
-                            version_names_list = list(vlist)
-                    except Exception:
-                        pass
-                    try:
-                        cur_ver = track_item.GetCurrentVersion(0)
-                        if isinstance(cur_ver, dict):
-                            current_version_name = cur_ver.get("versionName")
-                        elif isinstance(cur_ver, str):
-                            current_version_name = cur_ver
-                    except Exception:
-                        pass
-
-                # Get timeline endpoint for layout post-processing
-                try:
-                    track_item_endpoint = track_item.GetEnd()
-                except Exception:
-                    track_item_endpoint = track_item.GetStart() + 1
-
-                # Create ClipInfo
-                clip_info = ClipInfo(
-                    media_pool_item=media_item,
-                    start_frame=norm_start,
-                    end_frame=norm_end,
-                    timeline_inpoint=track_item.GetStart(),
-                    timeline_endpoint=track_item_endpoint,
-                    source_track_index=track_idx,
-                    source_timeline_name=timeline_name,
-                    is_reversed=is_reversed,
-                    is_retimed=is_retimed,
-                    is_frame_hold=is_frame_hold,
-                    is_non_linear_retime=is_non_linear,
-                    retime_percentage=retime_pct,
-                    xml_source_min=xml_min,
-                    xml_source_max=xml_max,
-                    source_name=source_clip_name,
-                    version_names=version_names_list,
-                    current_version_name=current_version_name,
-                    api_source_start=api_source_start,
-                    api_source_end=api_source_end,
-                )
-                # Bucket key: see clip_identity_key(). When preserving track layout
-                # we also include the track index to prevent cross-track merging.
-                identity_key = clip_identity_key(media_item, merge_by_source_file) or media_id
-                clips_key = f"{identity_key}_T{track_idx}" if preserve_track_layout else identity_key
-                clips.setdefault(clips_key, []).append(clip_info)
-                print(f"  Added clip to processing list: {item_name} "
-                      f"(Start: {norm_start}, End: {norm_end}, Track: {track_idx})")
-
-        # Clean up XML temp file
-        if xml_temp_path:
+    finally:
+        if switched_timeline and project is not None and orig_timeline is not None:
             try:
-                os.unlink(xml_temp_path)
-                print(f"  Cleaned up temp XML: {xml_temp_path}")
-            except OSError:
+                project.SetCurrentTimeline(orig_timeline)
+            except Exception:
                 pass
 
     if not clips:
         print("No valid clips found to process.")
         return [], [], 0
 
-    # Cross-bucket scan: files appearing under multiple bucket keys. With
-    # merge-by-file-path ON this should be empty (or only flag clips with
-    # missing File Path); with it OFF this is the classic "two MediaPoolItems,
-    # one source file" warning that explains unmerged subset/superset clips.
     path_to_buckets: dict[str, list[tuple[str, ClipInfo]]] = {}
     for bucket_key, bucket_clips in clips.items():
         for ci in bucket_clips:
@@ -1727,7 +1829,8 @@ def collect_desired_clips(
                 fp = ""
             if not fp:
                 continue
-            path_to_buckets.setdefault(fp, []).append((bucket_key, ci))
+            norm_fp = (clip_identity_key(ci.media_pool_item, True) or fp)
+            path_to_buckets.setdefault(norm_fp, []).append((bucket_key, ci))
 
     cross_bucket = []
     for fp, entries in path_to_buckets.items():
@@ -1754,16 +1857,9 @@ def collect_desired_clips(
                       f"MediaId={mid}  range={ci.start_frame}-{ci.end_frame}  "
                       f"(from '{ci.source_timeline_name}')")
         print("")
-    elif cross_bucket and merge_by_source_file:
-        # Should be rare — only files with missing File Path can land here.
-        print(f"NOTE: {len(cross_bucket)} file(s) still in multiple buckets despite "
-              f"merge-by-file-path being on (likely missing File Path).")
 
-    # Canonicalize MediaPoolItem per bucket: when merge-by-file-path is on, a
-    # single bucket may contain clips from multiple MediaPoolItems pointing at
-    # the same file. Pick the one with the widest source range (most Frames)
-    # as the canonical item for the merged ClipInfo so AppendToTimeline can
-    # place the merged range without hitting sub-clip range restrictions.
+    # Canonicalize MediaPoolItem per logical identity across all buckets (including
+    # across tracks in preserve_track_layout mode) so every copy uses the widest source item.
     if merge_by_source_file:
         def _item_frames(item) -> int:
             try:
@@ -1772,16 +1868,24 @@ def collect_desired_clips(
             except (ValueError, TypeError, Exception):
                 return 0
 
-        canonicalized_buckets = 0
-        for bucket_key, bucket_clips in clips.items():
-            distinct_items: dict = {}
+        by_identity: dict[str, list[ClipInfo]] = {}
+        for bucket_clips in clips.values():
             for ci in bucket_clips:
+                ik = clip_identity_key(ci.media_pool_item, True)
+                if ik:
+                    by_identity.setdefault(ik, []).append(ci)
+
+        canonicalized_buckets = 0
+        for _ik, id_clips in by_identity.items():
+            distinct_items: dict = {}
+            for ci in id_clips:
                 try:
                     mid = ci.media_pool_item.GetMediaId() or ""
                 except Exception:
                     mid = ""
-                if mid and mid not in distinct_items:
-                    distinct_items[mid] = ci.media_pool_item
+                key = mid or f"id:{id(ci.media_pool_item)}"
+                if key not in distinct_items:
+                    distinct_items[key] = ci.media_pool_item
             if len(distinct_items) <= 1:
                 continue
             canonical = max(distinct_items.values(), key=_item_frames)
@@ -1794,85 +1898,78 @@ def collect_desired_clips(
             print(f"INFO: Merging {len(distinct_items)} MediaPoolItems for "
                   f"'{canonical_path or canonical_name}'. Canonical: "
                   f"{canonical_name} ({canonical_frames}f)")
-            for ci in bucket_clips:
+            for ci in id_clips:
                 ci.media_pool_item = canonical
             canonicalized_buckets += 1
         if canonicalized_buckets:
             print(f"=== File-Path Merge: canonicalized {canonicalized_buckets} "
-                  f"bucket(s) across multiple MediaPoolItems ===")
+                  f"identity group(s) across multiple MediaPoolItems ===")
             print("")
 
-    # Merge overlapping clips for each media ID
     _p("Merging overlapping ranges...", 0, 0)
     for media_id in clips:
         clips[media_id] = merge_all_overlapping(clips[media_id], connection_threshold)
 
     print("Merged Clips — creating flat list for sorting...")
 
-    # Flatten into sorted list
     all_clip_infos: list[ClipInfo] = []
     for clip_infos in clips.values():
         all_clip_infos.extend(clip_infos)
 
-    # Track-layout post-processing: lay each source timeline as a contiguous block
     timeline_markers: list[dict] = []
     if preserve_track_layout:
-        # Preserve order in which source timelines were first encountered
         timeline_order: list[str] = []
         seen_tl: set = set()
+        tl_display_name: dict[str, str] = {}
         for ci in all_clip_infos:
-            tname = ci.source_timeline_name or "__unknown__"
-            if tname not in seen_tl:
-                timeline_order.append(tname)
-                seen_tl.add(tname)
+            tkey = ci.source_timeline_key or ci.source_timeline_name or "__unknown__"
+            if tkey not in seen_tl:
+                timeline_order.append(tkey)
+                seen_tl.add(tkey)
+                tl_display_name[tkey] = ci.source_timeline_name or "__unknown__"
 
-        # Group clips by source timeline
-        by_timeline: dict[str, list[ClipInfo]] = {tname: [] for tname in timeline_order}
+        by_timeline: dict[str, list[ClipInfo]] = {tkey: [] for tkey in timeline_order}
         for ci in all_clip_infos:
-            tname = ci.source_timeline_name or "__unknown__"
-            by_timeline[tname].append(ci)
+            tkey = ci.source_timeline_key or ci.source_timeline_name or "__unknown__"
+            by_timeline[tkey].append(ci)
 
         rebuilt: list[ClipInfo] = []
-        used_media_ids: set = set()
+        covered_ranges: dict[str, list[tuple[int, int]]] = {}
         output_cursor = 0
 
-        for tl_idx, tname in enumerate(timeline_order):
-            group = by_timeline[tname]
+        for tl_idx, tkey in enumerate(timeline_order):
+            group = by_timeline[tkey]
+            tname = tl_display_name[tkey]
             if not group:
                 continue
 
-            # a) subtract this timeline's own minimum inpoint.
-            # The endpoint fallback is resolved BEFORE the inpoint moves: read
-            # afterwards it would derive from the already-rebased inpoint and
-            # then subtract min_ip a second time.
             min_ip = min(ci.timeline_inpoint for ci in group)
             for ci in group:
                 endpoint = ci.timeline_endpoint or (ci.timeline_inpoint + 1)
                 ci.timeline_inpoint -= min_ip
                 ci.timeline_endpoint = endpoint - min_ip
 
-            # b) re-merge by (media_id, track) within this group
             regroup: dict[str, list[ClipInfo]] = {}
             for ci in group:
-                key = f"{ci.media_pool_item.GetMediaId()}_T{ci.source_track_index}"
+                ik = clip_identity_key(ci.media_pool_item, merge_by_source_file) or ci.media_pool_item.GetMediaId()
+                key = f"{ik}_T{ci.source_track_index}"
                 regroup.setdefault(key, []).append(ci)
             merged_group: list[ClipInfo] = []
             for subgroup in regroup.values():
                 merged_group.extend(merge_all_overlapping(subgroup, connection_threshold))
 
-            # c) filter out media already placed by an earlier timeline
             unique_group: list[ClipInfo] = []
             for ci in merged_group:
-                mid = ci.media_pool_item.GetMediaId()
-                if mid not in used_media_ids:
+                ik = clip_identity_key(ci.media_pool_item, merge_by_source_file) or ci.media_pool_item.GetMediaId()
+                already = any(ps <= ci.start_frame and pe >= ci.end_frame
+                              for ps, pe in covered_ranges.get(ik, ()))
+                if not already:
                     unique_group.append(ci)
+                    covered_ranges.setdefault(ik, []).append((ci.start_frame, ci.end_frame))
                 else:
                     print(f"  Skipping '{ci.media_pool_item.GetName()}' "
-                          f"(already covered by earlier timeline)")
-            for ci in merged_group:
-                used_media_ids.add(ci.media_pool_item.GetMediaId())
+                          f"({ci.start_frame}-{ci.end_frame}, already covered by earlier timeline)")
 
-            # Record block marker regardless of unique-clip count
             color = TIMELINE_BLOCK_MARKER_COLORS[tl_idx % len(TIMELINE_BLOCK_MARKER_COLORS)]
             timeline_markers.append({
                 "frame": output_cursor,
@@ -1886,11 +1983,12 @@ def collect_desired_clips(
                 continue
 
             block_end = max(
-                (ci.timeline_endpoint or (ci.timeline_inpoint + 1)) for ci in unique_group
+                max(ci.timeline_endpoint or (ci.timeline_inpoint + 1),
+                    ci.timeline_inpoint + max(1, ci.end_frame - ci.start_frame + 1))
+                for ci in unique_group
             )
 
             for ci in unique_group:
-                # Same ordering trap as above: resolve the fallback first.
                 endpoint = ci.timeline_endpoint or (ci.timeline_inpoint + 1)
                 ci.timeline_inpoint += output_cursor
                 ci.timeline_endpoint = endpoint + output_cursor
@@ -1903,15 +2001,13 @@ def collect_desired_clips(
         all_clip_infos = rebuilt
         print(f"After per-timeline processing: {len(all_clip_infos)} unique clip entries")
 
-    # Detect duplicate sets on the merged ClipInfo list (before timeline creation)
     if mark_duplicates:
         _p("Detecting duplicates...", 0, 0)
-        dup_set_count = find_duplicate_groups(all_clip_infos)
+        dup_set_count = find_duplicate_groups(all_clip_infos, merge_by_source_file=merge_by_source_file)
         print(f"Detected {dup_set_count} duplicate set(s) across {len(all_clip_infos)} clips")
     else:
         dup_set_count = 0
 
-    # Apply sorting
     if preserve_track_layout and sorting_method != "None":
         print(f"Preserve Source Track Layout is on — overriding sort '{sorting_method}' to 'None'")
         sorting_method = "None"
@@ -1953,13 +2049,22 @@ def placed_source_range(item) -> tuple:
 
 
 def with_linked(item) -> list:
-    """`item` plus everything linked to it, for DeleteClips.
-
-    Deleting only the video item of an A/V clip leaves its audio on the
-    timeline. Before 3.0 every slip retry did exactly that, so a run with
-    "Video Only" off left an orphaned audio clip behind for each retry.
-    """
+    """`item` plus everything linked to it, for DeleteClips."""
     return [item] + linked_others(item)
+
+
+def _pick_video_item(placed_items) -> object:
+    """Select the video item from AppendToTimeline's return list."""
+    for it in placed_items:
+        getter = getattr(it, "GetTrackTypeAndIndex", None)
+        if callable(getter):
+            try:
+                tr = getter()
+                if tr and str(tr[0]).lower() == "video":
+                    return it
+            except Exception:
+                pass
+    return placed_items[0]
 
 
 def append_clip_with_slip_compensation(
@@ -1973,29 +2078,11 @@ def append_clip_with_slip_compensation(
     timeline_fps: Optional[float] = None,
     allow_widening: bool = True,
 ) -> tuple:
-    """Append one ClipInfo, compensating for AppendToTimeline source-frame slip.
-
-    `timeline` must already be the project's current timeline — AppendToTimeline
-    always targets the current one.
-
-    Resolve sometimes places clips with their source in/out shifted by ±1 frame
-    (codec/internal anchor quirks). We re-query the placed clip; if it differs
-    from the target, delete it and retry with startFrame/endFrame adjusted by the
-    inverse of the observed slip. Capped at SLIP_RETRY_LIMIT retries; if still
-    off, fall back to widening the request by ±1 so the target range is fully
-    contained in the placed range (extra handle frames are acceptable, missing
-    frames are not). Pass allow_widening=False when the clip is going into a
-    tight gap where that extra frame has nowhere to go.
-
-    Returns (item, status, placed_source_start, placed_source_end). status is one
-    of "exact", "corrected", "widened", "unfixed", "unknown" or "error";
-    "unknown" covers an append that raised nothing but gave back no single
-    usable item to verify.
-    """
+    """Append one ClipInfo, compensating for AppendToTimeline source-frame slip."""
     mpi = clip_info.media_pool_item
     clip_name = mpi.GetName()
+    media_start, media_end = _media_bounds(mpi)
 
-    # Quiet FPS-mismatch check (loud warning only when triggered).
     try:
         _clip_fps_raw = mpi.GetClipProperty("FPS")
         _clip_fps_val = float(_clip_fps_raw) if _clip_fps_raw not in (None, "") else None
@@ -2009,13 +2096,8 @@ def append_clip_with_slip_compensation(
         )
 
     api_dict = sanitize_for_api(clip_info)
-    # Audio filtering: mediaType=1 is the documented way to import video only and
-    # works across all Resolve versions. importVideo/importAudio are kept as a
-    # belt-and-suspenders hint for newer API builds.
     if video_only:
         api_dict["mediaType"] = 1  # 1 = video, 2 = audio
-    api_dict["importVideo"] = True
-    api_dict["importAudio"] = not video_only
     if track_index is not None:
         api_dict["trackIndex"] = track_index
     if record_frame is not None:
@@ -2031,15 +2113,20 @@ def append_clip_with_slip_compensation(
         print(f"  Frame range attempted: {api_dict['startFrame']} to {api_dict['endFrame']}")
         return None, "error", None, None
 
-    if record_frame is not None:
+    if record_frame is not None and placed_items:
         print(f"  Placed on track {track_index} at frame {record_frame}")
+
+    def _delete_placed_and_linked(items_list, primary_item):
+        to_del = list(items_list)
+        for ln in with_linked(primary_item):
+            if all(ln is not existing for existing in to_del):
+                to_del.append(ln)
+        return timeline.DeleteClips(to_del, False)
 
     last_item = None
     retry_count = 0
     while placed_items and retry_count <= SLIP_RETRY_LIMIT:
-        if len(placed_items) != 1:
-            break  # unexpected multi-item return; don't try to fix
-        placed = placed_items[0]
+        placed = _pick_video_item(placed_items)
         last_item = placed
         actual_start, actual_end = placed_source_range(placed)
         if actual_start is None or actual_end is None:
@@ -2057,9 +2144,14 @@ def append_clip_with_slip_compensation(
                     f"{actual_start}-{actual_end}); no room to widen here"
                 )
                 return placed, "unfixed", actual_start, actual_end
-            # Widening fallback — extra frames are acceptable.
+            wide_start = max(media_start, target_start - 1)
+            wide_end = target_end + 1
+            if media_end is not None:
+                wide_end = min(wide_end, media_end + 1)
+            if wide_end <= wide_start:
+                return placed, "unfixed", actual_start, actual_end
             try:
-                timeline.DeleteClips(with_linked(placed), False)
+                _delete_placed_and_linked(placed_items, placed)
             except Exception:
                 print(
                     f"  ERROR: '{clip_name}' slip unfixable and DeleteClips "
@@ -2068,20 +2160,10 @@ def append_clip_with_slip_compensation(
                     f"(target {target_start}-{target_end})"
                 )
                 return placed, "unfixed", actual_start, actual_end
-            wide_start = max(0, target_start - 1)
-            wide_end = target_end + 1
-            try:
-                _media_end_raw = mpi.GetClipProperty("End")
-                _media_end = int(_media_end_raw) if _media_end_raw not in (None, "") else None
-            except (TypeError, ValueError, Exception):
-                _media_end = None
-            if _media_end is not None:
-                # GetClipProperty("End") is the inclusive last frame of the
-                # media; endFrame is exclusive, so the largest legal request is
-                # one past it.
-                wide_end = min(wide_end, _media_end + 1)
             api_dict["startFrame"] = wide_start
             api_dict["endFrame"] = wide_end
+            if record_frame is not None and wide_start < target_start:
+                api_dict["recordFrame"] = record_frame - (target_start - wide_start)
             try:
                 wide_items = media_pool.AppendToTimeline([api_dict])
             except Exception:
@@ -2094,8 +2176,8 @@ def append_clip_with_slip_compensation(
             covers = False
             w_start = w_end = None
             wide_item = None
-            if wide_items and len(wide_items) == 1:
-                wide_item = wide_items[0]
+            if wide_items:
+                wide_item = _pick_video_item(wide_items)
                 w_start, w_end = placed_source_range(wide_item)
                 if w_start is not None and w_end is not None:
                     covers = (w_start <= target_start and w_end >= target_end)
@@ -2114,9 +2196,16 @@ def append_clip_with_slip_compensation(
                 f"(frames missing)"
             )
             return wide_item, "unfixed", w_start, w_end
-        # Silent retry with inverse-of-observed-slip compensation.
+
+        next_start = max(media_start, api_dict["startFrame"] - start_delta)
+        next_end = api_dict["endFrame"] - end_delta
+        if media_end is not None:
+            next_end = min(next_end, media_end + 1)
+        if next_end <= next_start:
+            return placed, "unfixed", actual_start, actual_end
+
         try:
-            timeline.DeleteClips(with_linked(placed), False)
+            _delete_placed_and_linked(placed_items, placed)
         except Exception:
             print(
                 f"  ERROR: '{clip_name}' DeleteClips failed during "
@@ -2125,14 +2214,20 @@ def append_clip_with_slip_compensation(
                 f"(target {target_start}-{target_end})"
             )
             return placed, "unfixed", actual_start, actual_end
-        api_dict["startFrame"] = target_start - start_delta
-        api_dict["endFrame"] = target_end - end_delta
+        api_dict["startFrame"] = next_start
+        api_dict["endFrame"] = next_end
         try:
             placed_items = media_pool.AppendToTimeline([api_dict])
         except Exception:
             print(
                 f"  ERROR: '{clip_name}' retry append raised; clip is no "
                 f"longer on the timeline (target {target_start}-{target_end})"
+            )
+            return None, "unfixed", None, None
+        if not placed_items:
+            print(
+                f"  ERROR: '{clip_name}' retry append returned empty; clip is "
+                f"no longer on the timeline (attempted {next_start}-{next_end})"
             )
             return None, "unfixed", None, None
         last_item = None
@@ -2156,6 +2251,7 @@ def build_duplicate_marker_text(clip_info: ClipInfo) -> tuple:
 
 def build_retime_marker_text(clip_info: ClipInfo) -> tuple:
     """(name, note) for a retime marker. The colour is always Red."""
+    pct = clip_info.retime_percentage
     if clip_info.is_frame_hold:
         marker_text = "Frame Hold"
         marker_note = ("Source clip used a frame hold (freeze frame). "
@@ -2166,26 +2262,19 @@ def build_retime_marker_text(clip_info: ClipInfo) -> tuple:
                        "cover all frames used. Manual check recommended.")
         if clip_info.is_reversed:
             marker_note += " (originally reversed)"
-    elif (clip_info.retime_percentage is not None
-            and clip_info.retime_percentage >= EXTREME_RETIME_PERCENT):
-        # Past this speed the percentage stops being useful: a whip reads as
-        # "4616%", which tells a human nothing. Say what the clip actually
-        # spans instead, which is the number worth checking by eye.
+    elif pct is not None and abs(pct) >= EXTREME_RETIME_PERCENT:
         span = clip_info.end_frame - clip_info.start_frame + 1
         marker_text = "Extreme Retime"
-        # ASCII only: marker text round-trips through the scripting bridge and
-        # back out through GetMarkers on every subsequent run.
         marker_note = (
             f"Whip or speed ramp - check by hand. {span} source frames "
             f"({clip_info.start_frame}-{clip_info.end_frame}) played over "
-            f"roughly {max(1, round(span * 100 / clip_info.retime_percentage))} "
+            f"roughly {max(1, round(span * 100 / abs(pct)))} "
             f"timeline frames."
         )
         if clip_info.is_reversed:
             marker_note += " (originally reversed)"
     else:
-        speed_value = clip_info.retime_percentage
-        speed_str = f"{speed_value:.1f}" if speed_value is not None else "Unknown"
+        speed_str = f"{pct:.1f}" if pct is not None else "Unknown"
         marker_text = "Retimed Clip"
         marker_note = f"Manual check recommended. Speed: {speed_str}%"
         if clip_info.is_reversed:
@@ -2530,7 +2619,7 @@ def linked_item_room(timeline, linked_item, timeline_start: int = 0):
     own = item_uid(linked_item)
     bounds = []
     for other in items:
-        if other is None or other is linked_item:
+        if other is None or other is linked_item or is_transition_item(other):
             continue
         if own is not None and item_uid(other) == own:
             continue
@@ -2544,13 +2633,7 @@ def linked_item_room(timeline, linked_item, timeline_start: int = 0):
 
 def apply_trim(item, left: int, right: int, new_left: int, new_right: int,
                old_src: tuple) -> tuple:
-    """Trim `item` to the new offsets. (ok, achieved_start, achieved_end, why).
-
-    On any refusal or a read-back that does not match, the original offsets are
-    put back and ok is False, so the caller can fall back to a rebuild. The
-    achieved range is derived from the offsets, not from GetSourceEndFrame(),
-    which has no single convention.
-    """
+    """Trim `item` to the new offsets, running growing edits before shrinking edits."""
     def _restore():
         try:
             item.SetLeftOffset(left)
@@ -2561,9 +2644,15 @@ def apply_trim(item, left: int, right: int, new_left: int, new_right: int,
         except Exception:
             pass
 
-    for setter, current, wanted, side in (
-            ("SetLeftOffset", left, new_left, "head"),
-            ("SetRightOffset", right, new_right, "tail")):
+    steps = [
+        ("SetLeftOffset", left, new_left, "head"),
+        ("SetRightOffset", right, new_right, "tail"),
+    ]
+    # Apply growing offsets (smaller offset value) before shrinking ones so a
+    # crossing shift on a short clip does not transiently collapse duration <= 0.
+    steps.sort(key=lambda s: 0 if s[2] < s[1] else 1)
+
+    for setter, current, wanted, side in steps:
         if wanted == current:
             continue
         try:
@@ -2631,7 +2720,7 @@ def scan_timeline_placements(timeline, merge_by_source_file: bool) -> tuple:
             continue
 
         for item in items:
-            if item is None:
+            if item is None or is_transition_item(item):
                 continue
             try:
                 media_pool_item = item.GetMediaPoolItem()
@@ -2662,19 +2751,10 @@ def scan_timeline_placements(timeline, merge_by_source_file: bool) -> tuple:
             source_start = min(raw_start, raw_end)
             source_end = max(raw_start, raw_end)
 
-            # GetSourceEndFrame() does not answer with one convention. On a clip
-            # a human cut it is the inclusive last frame, so end - start + 1 ==
-            # duration. On a clip AppendToTimeline placed from an explicit range
-            # it mirrors back the EXCLUSIVE endFrame that was requested, so
-            # end - start + 1 == duration + 1. Duration is the reliable one, so
-            # use it to spot the exclusive form and bring it back to inclusive —
-            # otherwise every clip this tool placed reads one frame longer than
-            # the conform clip it was pulled from.
-            #
-            # Only an exact one-frame overhang is corrected. A retimed clip has a
-            # timeline duration unrelated to its source span and must not be
-            # touched here.
-            if source_end - source_start + 1 - duration == 1:
+            spd = item_speed_percent(item)
+            if ((spd is None or abs(spd - 100.0) < 0.01)
+                    and raw_end >= raw_start
+                    and source_end - source_start + 1 - duration == 1):
                 source_end -= 1
 
             accepted_start, accepted_end = read_accepted_range(normalised_markers(item))
@@ -2826,25 +2906,26 @@ def run_workflow(
     import_clip_names: bool,
     preserve_track_layout: bool,
     merge_by_source_file: bool = True,
+    pull_handles: int = 0,
     progress: Optional["ProgressUI"] = None,
-) -> None:
+):
     """Execute the complete timeline generation workflow."""
+
+    connection_threshold = max(0, int(connection_threshold))
+    pull_handles = max(0, int(pull_handles or 0))
 
     def _p(stage: str, current: int = 0, total: int = 0) -> None:
         if progress is not None:
             progress.set(stage, current, total)
 
-    # Get project context — resolve is a pre-injected global in Resolve's scripting environment
     project_manager = resolve.GetProjectManager()  # noqa: F821
     project = project_manager.GetCurrentProject()
+    if project is None:
+        print("No project is open.")
+        return None
     media_pool = project.GetMediaPool()
     num_timelines = project.GetTimelineCount()
 
-    # Build timeline name lookup. Kept eager because it has a second consumer —
-    # destination-timeline name deduplication further down — which runs on every
-    # invocation. As a way of resolving a source timeline it is superseded by
-    # get_timeline_for_media_pool_item() and only used as the pre-21.0.4
-    # fallback. (The Lua variant builds this lazily; it has no second consumer.)
     project_timelines = {}
     for timeline_idx in range(1, num_timelines + 1):
         tl = project.GetTimelineByIndex(timeline_idx)
@@ -2852,10 +2933,11 @@ def run_workflow(
             project_timelines[tl.GetName()] = tl
 
     source_timelines = resolve_source_timelines(
-        media_pool, selection_method, project_timelines, progress_cb=_p,
+        media_pool, selection_method, project_timelines,
+        progress_cb=_p, skip_managed=True,
     )
     if not source_timelines:
-        return
+        return None
 
     all_clip_infos, timeline_markers, dup_set_count = collect_desired_clips(
         source_timelines,
@@ -2868,13 +2950,13 @@ def run_workflow(
         preserve_track_layout=preserve_track_layout,
         merge_by_source_file=merge_by_source_file,
         sorting_method=sorting_method,
+        pull_handles=pull_handles,
+        project=project,
         progress_cb=_p,
     )
     if not all_clip_infos:
-        return
+        return None
 
-    # Create new timeline — dedupe name against existing project timelines.
-    # If "All_Sources" exists, try "All_Sources_01", "All_Sources_02", …
     if dst_timeline_name in project_timelines:
         counter = 1
         while True:
@@ -2888,44 +2970,32 @@ def run_workflow(
 
     print("Adding all clips to new timeline...")
     new_timeline = media_pool.CreateEmptyTimeline(dst_timeline_name)
-    # Not an assert: `python -O` strips those, and AppendToTimeline always
-    # targets the current timeline, so failing to switch would append every
-    # clip onto whatever the user happened to have open.
     if new_timeline is None:
         print(f"ERROR: could not create the timeline '{dst_timeline_name}'. "
               f"Nothing was changed.")
-        return
+        return None
     if not project.SetCurrentTimeline(new_timeline):
         print(f"ERROR: created '{dst_timeline_name}' but could not make it "
               f"current. Aborting rather than appending to the wrong timeline.")
-        return
+        return None
 
-    # Capture timeline FPS so per-clip code can warn on FPS mismatches.
     _timeline_fps_str = ""
-    try:
-        _timeline_fps_str = new_timeline.GetSetting("timelineFrameRate") or ""
-    except Exception:
-        _timeline_fps_str = ""
-    if not _timeline_fps_str:
+    _timeline_fps = None
+    for fps_holder in (new_timeline, project):
         try:
-            _timeline_fps_str = project.GetSetting("timelineFrameRate") or ""
+            raw_fps = fps_holder.GetSetting("timelineFrameRate") or ""
         except Exception:
-            _timeline_fps_str = ""
-    try:
-        _timeline_fps = float(_timeline_fps_str) if _timeline_fps_str else None
-    except (TypeError, ValueError):
-        _timeline_fps = None
+            raw_fps = ""
+        if not raw_fps:
+            continue
+        _timeline_fps_str = str(raw_fps)
+        try:
+            _timeline_fps = float(_timeline_fps_str)
+            break
+        except (TypeError, ValueError):
+            _timeline_fps = None
     print(f"Timeline FPS: {_timeline_fps_str or '<unknown>'}")
 
-    # AppendToTimeline's recordFrame is ABSOLUTE - the same space as
-    # TimelineItem.GetStart() - while the preserve-layout cursor and its block
-    # markers are both zero-based offsets. A new timeline normally starts at
-    # 01:00:00:00, so passing the raw cursor puts every clip an hour before the
-    # timeline's own start: verified on 21.0.4.5, recordFrame=0 on a timeline
-    # starting at 90000 places the clip at absolute frame 0, GetEndFrame() does
-    # not even count it, and the block marker meant to label it lands 90000
-    # frames away. Rebase the cursor onto the timeline start so clips and
-    # markers agree.
     _timeline_start = 0
     _start_getter = getattr(new_timeline, "GetStartFrame", None)
     if callable(_start_getter):
@@ -2934,7 +3004,6 @@ def run_workflow(
         except Exception:
             _timeline_start = 0
 
-    # Pre-create video tracks to cover the highest source_track_index
     if preserve_track_layout and all_clip_infos:
         max_track = max(ci.source_track_index for ci in all_clip_infos)
         cur = new_timeline.GetTrackCount("video")
@@ -2943,13 +3012,12 @@ def run_workflow(
             cur += 1
             print(f"Pre-created video track {cur}")
 
-    # Add clips — single code path for all clip types
     append_success_count = 0
     append_error_count = 0
-    # Slip-compensation telemetry (summarised at the end of the append phase).
-    slip_corrected_count = 0  # clips that landed on target after retry
-    slip_widened_count = 0    # clips that needed the ±1 widening fallback
-    slip_unfixed_count = 0    # clips where even widening didn't cover target
+    slip_corrected_count = 0
+    slip_widened_count = 0
+    slip_unfixed_count = 0
+    placed_records: list[tuple[object, ClipInfo]] = []
     total_to_append = len(all_clip_infos)
 
     for i, clip_info in enumerate(all_clip_infos):
@@ -2959,7 +3027,6 @@ def run_workflow(
         print(f"  Clip name: {clip_name}")
         print(f"  Frame range: {clip_info.start_frame} to {clip_info.end_frame}")
 
-        # Log original clip status
         status_parts = []
         if clip_info.is_reversed:
             status_parts.append("REVERSED")
@@ -2981,18 +3048,36 @@ def run_workflow(
                           if preserve_track_layout else None),
             timeline_fps=_timeline_fps,
         )
-        # "unknown" is an append that raised nothing but gave back no usable
-        # item, which means nothing was placed — a failure, not a success.
-        if _status in ("error", "unknown"):
+        if _item is None or _status in ("error", "unknown"):
             append_error_count += 1
         else:
             append_success_count += 1
+            placed_records.append((_item, clip_info))
         if _status == "corrected":
             slip_corrected_count += 1
         elif _status == "widened":
             slip_widened_count += 1
         elif _status == "unfixed":
             slip_unfixed_count += 1
+
+    # Post-hoc audio cleanup fallback when video_only=True
+    if video_only:
+        try:
+            aud_tracks = int(new_timeline.GetTrackCount("audio") or 0)
+        except Exception:
+            aud_tracks = 0
+        stray_audio = []
+        for a_idx in range(1, aud_tracks + 1):
+            try:
+                stray_audio.extend(new_timeline.GetItemListInTrack("audio", a_idx) or [])
+            except Exception:
+                pass
+        if stray_audio:
+            try:
+                if new_timeline.DeleteClips(stray_audio, False):
+                    print(f"Audio cleanup: removed {len(stray_audio)} stray audio clip(s)")
+            except Exception:
+                pass
 
     print(f"Clip addition summary: {append_success_count} succeeded, "
           f"{append_error_count} failed")
@@ -3004,7 +3089,6 @@ def run_workflow(
         )
     print(f"New timeline created: {dst_timeline_name}")
 
-    # Post-processing: source-timeline ruler markers (preserve-layout mode)
     if preserve_track_layout and timeline_markers:
         print("Adding timeline block markers...")
         for m in timeline_markers:
@@ -3020,122 +3104,91 @@ def run_workflow(
             else:
                 print(f"  WARNING: failed to add marker '{m['name']}' at frame {m['frame']}")
 
-    # Post-processing: one walk of the new timeline for all three passes.
-    #
-    # These used to be three separate loops, each calling
-    # get_all_timeline_clips() again (three full track walks, each re-printing
-    # every clip's name and file path) and each re-querying
-    # GetSourceStartFrame/GetSourceEndFrame/GetName on the SAME timeline item
-    # once per candidate ClipInfo -- none of which depend on the candidate. On a
-    # 500-clip timeline that is on the order of 10^5 redundant bridge calls per
-    # pass. Now the timeline is walked once, the per-item values are read once,
-    # and candidates are looked up by source name instead of scanned linearly.
     if mark_duplicates or mark_retimed_clips or import_clip_names:
         _p("Marking clips...", 0, 0)
-        clip_list = get_all_timeline_clips(new_timeline)
-        total_clips = len(clip_list)
-
-        # Candidates bucketed by source name: the first half of the match test
-        # is an equality on it, so only same-named ClipInfos can ever match.
-        by_source_name: dict[str, list[ClipInfo]] = {}
-        for clip_info in all_clip_infos:
-            try:
-                key = clip_info.media_pool_item.GetName()
-            except Exception:
-                continue
-            by_source_name.setdefault(key, []).append(clip_info)
-
+        total_clips = len(placed_records)
         dup_marker_count = dup_success_count = 0
         retime_marker_count = retime_success_count = 0
         name_apply_count = version_apply_count = 0
 
-        for ci_idx, timeline_clip in enumerate(clip_list, start=1):
-            _p(f"Marking: {timeline_clip.name}", ci_idx, total_clips)
+        for ci_idx, (placed_item, match) in enumerate(placed_records, start=1):
+            clip_label = match.media_pool_item.GetName()
+            _p(f"Marking: {clip_label}", ci_idx, total_clips)
 
-            # Read once per placed clip, not once per candidate.
             try:
-                item_name = timeline_clip.media_pool_item.GetName()
-                source_start = timeline_clip.clip.GetSourceStartFrame()
-                source_end = timeline_clip.clip.GetSourceEndFrame()
-                clip_duration = timeline_clip.clip.GetDuration()
+                source_start = int(placed_item.GetSourceStartFrame())
+                clip_duration = max(1, int(placed_item.GetDuration()))
             except Exception:
-                continue
-            if None in (source_start, source_end, clip_duration):
-                continue
-
-            match = None
-            for clip_info in by_source_name.get(item_name, ()):
-                if (source_start >= clip_info.start_frame - SLIP_TOLERANCE
-                        and source_end <= clip_info.end_frame + SLIP_TOLERANCE):
-                    match = clip_info
-                    break
-            if match is None:
                 continue
 
             if mark_duplicates and match.duplicate_set_index is not None:
                 color, marker_text, marker_note = build_duplicate_marker_text(match)
-                position = source_start + math.floor(clip_duration * 0.25)
-                try:
-                    success = timeline_clip.clip.AddMarker(
-                        position, color, marker_text, marker_note, 1, "")
-                except Exception:
-                    success = False
+                position = pick_marker_frame(
+                    source_start, clip_duration, normalised_markers(placed_item), 0.25)
                 dup_marker_count += 1
+                success = False
+                if position >= 0:
+                    try:
+                        success = bool(placed_item.AddMarker(
+                            position, color, marker_text, marker_note, 1, ""))
+                    except Exception:
+                        success = False
                 if success:
                     dup_success_count += 1
-                    print(f"  Added duplicate marker to: {timeline_clip.name}")
+                    print(f"  Added duplicate marker to: {clip_label}")
                 else:
-                    print(f"  Failed to add duplicate marker to: {timeline_clip.name}")
+                    print(f"  Failed to add duplicate marker to: {clip_label}")
 
             if mark_retimed_clips and match.is_retimed:
                 marker_text, marker_note = build_retime_marker_text(match)
-                position = source_start + math.floor(clip_duration * 0.5)
-                try:
-                    success = timeline_clip.clip.AddMarker(
-                        position, "Red", marker_text, marker_note, 1, "")
-                except Exception:
-                    success = False
+                position = pick_marker_frame(
+                    source_start, clip_duration, normalised_markers(placed_item), 0.5)
                 retime_marker_count += 1
+                success = False
+                if position >= 0:
+                    try:
+                        success = bool(placed_item.AddMarker(
+                            position, "Red", marker_text, marker_note, 1, ""))
+                    except Exception:
+                        success = False
                 if success:
                     retime_success_count += 1
-                    print(f"  Added retime marker to clip: {timeline_clip.name}")
+                    print(f"  Added retime marker to clip: {clip_label}")
                 else:
-                    print(f"  Failed to add retime marker to clip: {timeline_clip.name}")
+                    print(f"  Failed to add retime marker to clip: {clip_label}")
 
             if import_clip_names:
                 if match.source_name:
                     ok = False
                     try:
-                        ok = timeline_clip.clip.SetName(match.source_name)
+                        ok = bool(placed_item.SetName(match.source_name))
                     except Exception:
                         pass
                     if ok:
                         print(f"  Renamed clip to: {match.source_name}")
                         name_apply_count += 1
                     else:
-                        print(f"  WARNING: SetName failed for: {timeline_clip.name}")
+                        print(f"  WARNING: SetName failed for: {clip_label}")
 
                 vnames = match.version_names or []
                 if vnames:
                     for vname in vnames:
                         try:
-                            timeline_clip.clip.AddVersion(vname, 0)
+                            placed_item.AddVersion(vname, 0)
                         except Exception:
                             pass
                     if match.current_version_name:
                         set_ok = False
-                        try:
-                            set_ok = timeline_clip.clip.SetCurrentVersion(
-                                match.current_version_name, 0)
-                        except Exception:
-                            pass
+                        loader = getattr(placed_item, "LoadVersionByName", None)
+                        if callable(loader):
+                            try:
+                                set_ok = bool(loader(match.current_version_name, 0))
+                            except Exception:
+                                set_ok = False
                         if set_ok:
-                            print(f"  Set active version "
-                                  f"'{match.current_version_name}' on: "
-                                  f"{timeline_clip.name}")
+                            print(f"  Loaded version '{match.current_version_name}' on: {clip_label}")
                         else:
-                            print(f"  WARNING: SetCurrentVersion failed for: "
-                                  f"{timeline_clip.name}")
+                            print(f"  WARNING: LoadVersionByName failed for: {clip_label}")
                     version_apply_count += 1
 
         if mark_duplicates:
@@ -3151,12 +3204,6 @@ def run_workflow(
             print(f"Clip names applied to {name_apply_count} clips.")
             print(f"Color version names applied to {version_apply_count} clips.")
 
-
-    # Range Audit: flag any clip whose final source range on the new timeline
-    # grew significantly versus the raw API-reported range. Growth past 1.0x
-    # comes from XML retime expansion of a constituent or, since 3.1, from
-    # transition handles on a short clip — so this is the primary diagnostic
-    # when clips end up longer than expected.
     audit_rows = []
     for ci in all_clip_infos:
         if ci.api_source_start is None or ci.api_source_end is None:
@@ -3178,8 +3225,8 @@ def run_workflow(
         print("")
         print(f"=== Range Audit: {len(audit_rows)} clip(s) grew "
               f">={RANGE_AUDIT_GROWTH_THRESHOLD:.1f}x vs raw API range ===")
-        print("(Cause: XML retime expansion, or transition handles on a short "
-              "clip — see the TRANSITION HANDLES lines above. Disabling 'Use "
+        print("(Cause: XML retime expansion, pull handles, or transition handles on a short "
+              "clip — see TRANSITION HANDLES lines above. Disabling 'Use "
               "XML for Precise Retime Detection' removes the first.)")
         for (growth, name, tl, api_s, api_e, api_d,
              fin_s, fin_e, fin_d, non_lin) in audit_rows:
@@ -3191,11 +3238,6 @@ def run_workflow(
     elif use_xml_retime:
         print("Range Audit: no clips grew significantly beyond API range.")
 
-    # Stamp the manifest. Which source timelines this was built from and with
-    # which settings is not recoverable by looking at the result, so without
-    # this an update on the timeline we just made has nothing to re-read and
-    # has to be adopted by hand. run_counter stays 0 and adopted stays False:
-    # it has had no update runs, and it was not taken over from anyone.
     _p("Recording sources...", 0, 0)
     new_timeline_uid = ""
     _uid_getter = getattr(new_timeline, "GetUniqueId", None)
@@ -3219,6 +3261,7 @@ def run_workflow(
             mark_duplicates=mark_duplicates,
             mark_retimed_clips=mark_retimed_clips,
             preserve_track_layout=preserve_track_layout,
+            pull_handles=pull_handles,
         ),
         utc_now_iso(),
         TOOL_VERSION,
@@ -3230,6 +3273,17 @@ def run_workflow(
 
     _p("Done!", 1, 1)
     print("Done!")
+    return {
+        "mode": MODE_CREATE,
+        "timeline_name": dst_timeline_name,
+        "succeeded": append_success_count,
+        "failed": append_error_count,
+        "dup_sets": dup_set_count,
+        "slip_corrected": slip_corrected_count,
+        "slip_widened": slip_widened_count,
+        "slip_unfixed": slip_unfixed_count,
+        "audit_count": len(audit_rows),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3387,6 +3441,73 @@ def capture_item_state(item, track_index: int) -> ItemState:
             state.version_names = list(versions(0) or [])
         except Exception:
             state.version_names = []
+        try:
+            state.remote_version_names = list(versions(1) or [])
+        except Exception:
+            state.remote_version_names = []
+        if len(state.remote_version_names) > 1:
+            state.has_grade = True
+
+    if not state.has_grade:
+        ng_fn = getattr(item, "GetNodeGraph", None)
+        if callable(ng_fn):
+            try:
+                ng = ng_fn()
+            except Exception:
+                ng = None
+            if ng is not None:
+                try:
+                    num_nodes = int(getattr(ng, "GetNumNodes", lambda: 1)() or 1)
+                    if num_nodes > 1:
+                        state.has_grade = True
+                except Exception:
+                    pass
+                if not state.has_grade:
+                    try:
+                        if getattr(ng, "GetLUT", lambda _i: "")(1):
+                            state.has_grade = True
+                    except Exception:
+                        pass
+                if not state.has_grade:
+                    try:
+                        if getattr(ng, "GetToolsInNode", lambda _i: [])(1):
+                            state.has_grade = True
+                    except Exception:
+                        pass
+
+    if not state.has_grade:
+        cdl_fn = getattr(item, "GetCDL", None)
+        if callable(cdl_fn):
+            try:
+                cdl = cdl_fn(1)
+            except TypeError:
+                try:
+                    cdl = cdl_fn()
+                except Exception:
+                    cdl = None
+            except Exception:
+                cdl = None
+            if isinstance(cdl, dict):
+                def _non_neutral(val_str, target):
+                    for tok in str(val_str or "").split():
+                        try:
+                            if abs(float(tok) - target) > 1e-4:
+                                return True
+                        except ValueError:
+                            pass
+                    return False
+
+                if (_non_neutral(cdl.get("Slope"), 1.0)
+                        or _non_neutral(cdl.get("Offset"), 0.0)
+                        or _non_neutral(cdl.get("Power"), 1.0)):
+                    state.has_grade = True
+                sat = cdl.get("Saturation")
+                if not state.has_grade and sat not in (None, ""):
+                    try:
+                        if abs(float(sat) - 1.0) > 1e-4:
+                            state.has_grade = True
+                    except (TypeError, ValueError):
+                        pass
 
     state.linked_item_count = len(linked_others(item))
 
@@ -3523,7 +3644,7 @@ def build_track_occupancy(timeline) -> dict:
         except Exception:
             items = None
         for item in items or []:
-            if item is None:
+            if item is None or is_transition_item(item):
                 continue
             try:
                 start = item.GetStart()
@@ -3622,19 +3743,10 @@ def timeline_source_record(name: str, timeline) -> dict:
 
 
 def clamp_desired_to_media(clip_info: ClipInfo) -> tuple:
-    """(start, end) clamped to the media's own extents.
-
-    Asking for frames past the end of the file produces a placement that can
-    never match the request, which without clamping reads as a change forever.
-    Update-path only — create mode's behaviour is deliberately untouched.
-    """
-    start = max(0, clip_info.start_frame)
+    """(start, end) clamped to the media's own extents."""
+    media_start, media_end = _media_bounds(clip_info.media_pool_item)
+    start = max(media_start, clip_info.start_frame)
     end = clip_info.end_frame
-    try:
-        raw = clip_info.media_pool_item.GetClipProperty("End")
-        media_end = int(raw) if raw not in (None, "") else None
-    except (TypeError, ValueError, Exception):
-        media_end = None
     if media_end is not None:
         end = min(end, media_end)
     if end < start:
@@ -3643,11 +3755,7 @@ def clamp_desired_to_media(clip_info: ClipInfo) -> tuple:
 
 
 def remove_update_markers(item, markers: dict) -> int:
-    """Delete a clip's own update markers, before a trimmed clip gets this run's.
-
-    A rebuilt clip drops them on the way through restore_item_state(); a trimmed
-    clip keeps every marker, so without this each run would stack another one.
-    """
+    """Delete a clip's own update markers, before a trimmed clip gets this run's."""
     deleter = getattr(item, "DeleteMarkerAtFrame", None)
     if not callable(deleter):
         return 0
@@ -3665,7 +3773,7 @@ def remove_update_markers(item, markers: dict) -> int:
 
 def write_update_marker(item, kind: str, run_no: int, note: str,
                         marker_name: str, desired_range=None) -> bool:
-    """Add this run's marker to a clip, stepping off any frame already taken."""
+    """Add this run's marker to a clip within [source_start, source_end], stepping off collisions."""
     adder = getattr(item, "AddMarker", None)
     if not callable(adder):
         return False
@@ -3677,9 +3785,20 @@ def write_update_marker(item, kind: str, run_no: int, note: str,
     if source_start is None or duration is None:
         return False
 
+    s_start = int(source_start)
+    dur = max(1, int(duration))
+    try:
+        raw_end = item.GetSourceEndFrame()
+    except Exception:
+        raw_end = None
+    if raw_end is not None:
+        lo = min(s_start, int(raw_end))
+        hi = max(s_start, int(raw_end))
+        dur = max(1, min(dur, hi - lo + 1))
+        s_start = lo
+
     existing = normalised_markers(item)
-    frame = pick_marker_frame(int(source_start), int(duration), existing,
-                              UPDATE_MARKER_FRACTION)
+    frame = pick_marker_frame(s_start, dur, existing, UPDATE_MARKER_FRACTION)
     if frame < 0:
         print(f"  WARNING: no free frame for an update marker on "
               f"'{marker_name}'.")
@@ -3701,31 +3820,36 @@ def write_update_marker(item, kind: str, run_no: int, note: str,
 # Update Workflow
 # ---------------------------------------------------------------------------
 
-def previous_update_note(markers: dict) -> str:
-    """The note off a clip's own update marker, so the changelog can accumulate."""
-    for frame in sorted(markers, reverse=True):
-        info = markers[frame] or {}
+def _sorted_update_markers(markers: dict) -> list:
+    """Update markers ordered newest first by recorded run number, then frame."""
+    found = []
+    for frame in sorted(markers or {}):
+        info = (markers or {})[frame] or {}
         custom = info.get("customData") or ""
-        if isinstance(custom, str) and custom.startswith(UPDATE_MARKER_PREFIX):
-            return info.get("note") or ""
+        if not isinstance(custom, str) or not custom.startswith(UPDATE_MARKER_PREFIX):
+            continue
+        run_num = -1
+        try:
+            data = json.loads(custom[len(UPDATE_MARKER_PREFIX):])
+            if isinstance(data, dict) and isinstance(data.get("run"), int):
+                run_num = data["run"]
+        except (ValueError, TypeError):
+            data = None
+        found.append((run_num, int(frame), info, data))
+    found.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return found
+
+
+def previous_update_note(markers: dict) -> str:
+    """The note off the newest update marker, so the changelog can accumulate."""
+    for _run_num, _frame, info, _data in _sorted_update_markers(markers):
+        return info.get("note") or ""
     return ""
 
 
 def previous_update_kind(markers: dict) -> Optional[str]:
-    """The kind recorded by a clip's own update marker, or None.
-
-    Used to avoid stacking a fresh "no longer used" marker onto a clip on every
-    subsequent run — it stays unused, and one marker saying so is enough.
-    """
-    for frame in sorted(markers, reverse=True):
-        info = markers[frame] or {}
-        custom = info.get("customData") or ""
-        if not isinstance(custom, str) or not custom.startswith(UPDATE_MARKER_PREFIX):
-            continue
-        try:
-            data = json.loads(custom[len(UPDATE_MARKER_PREFIX):])
-        except (ValueError, TypeError):
-            continue
+    """The kind recorded by the newest update marker, or None."""
+    for _run_num, _frame, _info, data in _sorted_update_markers(markers):
         if isinstance(data, dict) and isinstance(data.get("kind"), str):
             return data["kind"]
     return None
@@ -3747,7 +3871,8 @@ def run_update_workflow(
     progress: Optional["ProgressUI"] = None,
     make_room: str = ROOM_SHIFT,
     sync_stacked: bool = True,
-) -> None:
+    pull_handles: int = 0,
+) -> Optional[dict]:
     """Reconcile the current All Clips timeline against its source timelines.
 
     Minimal disturbance: only clips whose source range actually moved are
@@ -3755,6 +3880,8 @@ def run_update_workflow(
     room (_trim_in_place); otherwise they are rebuilt, which costs that clip its
     grade and Fusion comps. Everything else is left exactly as it is.
     """
+    connection_threshold = max(0, int(connection_threshold))
+    pull_handles = max(0, int(pull_handles))
 
     def _p(stage: str, current: int = 0, total: int = 0) -> None:
         if progress is not None:
@@ -3764,13 +3891,13 @@ def run_update_workflow(
     project = project_manager.GetCurrentProject()
     if project is None:
         print("No project is open.")
-        return
+        return None
     media_pool = project.GetMediaPool()
 
     target = project.GetCurrentTimeline()
     if target is None:
         print("No current timeline. Open the All Clips timeline you want to update.")
-        return
+        return None
 
     target_name = target.GetName()
     target_uid = ""
@@ -3800,6 +3927,7 @@ def run_update_workflow(
         mark_retimed_clips=mark_retimed_clips,
         preserve_track_layout=bool(
             ((manifest or {}).get("settings") or {}).get("preserve_track_layout")),
+        pull_handles=pull_handles,
     )
 
     if manifest is None:
@@ -3808,7 +3936,7 @@ def run_update_workflow(
             print("  Nothing records where its clips came from, so there is nothing "
                   "to re-read. Choose 'Current selection' as the source to adopt "
                   "this timeline, or use Create New Timeline instead.")
-            return
+            return None
         print("  ADOPTING unmanaged timeline — sources come from the current selection.")
     else:
         print(f"Manifest found via {store}: run {manifest.get('run_counter', 0)}, "
@@ -3816,7 +3944,7 @@ def run_update_workflow(
               f"{len(manifest.get('sources') or [])} recorded source timeline(s)")
         recorded = manifest.get("settings") or {}
         for key in ("connection_threshold", "merge_by_source_file",
-                    "use_xml_retime", "allow_disabled_clips"):
+                    "use_xml_retime", "allow_disabled_clips", "pull_handles"):
             if key in recorded and recorded[key] != current_settings[key]:
                 print(f"  WARNING: {key} changed since the last run "
                       f"({recorded[key]!r} -> {current_settings[key]!r}). Merged "
@@ -3865,7 +3993,8 @@ def run_update_workflow(
     seen_keys = set()
     for name, timeline in sources:
         record = timeline_source_record(name, timeline)
-        if target_uid and record["uid"] == target_uid:
+        if timeline is target or (target_uid and record["uid"] == target_uid) \
+                or (not target_uid and target_name and name == target_name):
             print(f"  Skipping '{name}': that is the timeline being updated.")
             continue
         key = record["uid"] or f"name:{name}"
@@ -3876,7 +4005,7 @@ def run_update_workflow(
 
     if not unique_sources:
         print("No source timelines to read. Nothing to do.")
-        return
+        return None
     print(f"Reading {len(unique_sources)} source timeline(s): "
           f"{', '.join(name for name, _tl in unique_sources)}")
 
@@ -3934,10 +4063,12 @@ def run_update_workflow(
         preserve_track_layout=False,
         merge_by_source_file=merge_by_source_file,
         sorting_method="Source Name",
+        pull_handles=pull_handles,
+        project=project,
         progress_cb=_p,
     )
     if not all_clip_infos:
-        return
+        return None
 
     for clip_info in all_clip_infos:
         clip_info.start_frame, clip_info.end_frame = clamp_desired_to_media(clip_info)
@@ -3988,6 +4119,7 @@ def run_update_workflow(
             already_flagged += 1
         else:
             removed.append(diff)
+    removed_ids = {id(d) for d in removed}
 
     print("")
     print(f"=== Update plan for '{target_name}' (run {run_no}) ===")
@@ -4011,6 +4143,8 @@ def run_update_workflow(
             print(f"  + new       {diff.clip_info.media_pool_item.GetName()} "
                   f"{diff.clip_info.start_frame}-{diff.clip_info.end_frame}")
         elif diff.kind == "dropped":
+            if id(diff) not in removed_ids:
+                continue
             print(f"  - unused    {diff.placed.name or diff.identity} "
                   f"{diff.placed.source_start}-{diff.placed.source_end}")
         elif diff.kind == "stacked":
@@ -4050,13 +4184,14 @@ def run_update_workflow(
             manifest = manifest_add_run(manifest, run_record)
         write_manifest(target, manifest)
 
-    # A stacked clip an earlier run (or an earlier version) flagged as no longer
-    # used is not: take that marker off again.
+    # A stacked clip or a returning unchanged shot an earlier run flagged as
+    # no longer used is not unused now: take that stale marker off again.
     if not dry_run:
-        for stacked_diff in stacked_diffs:
-            stale = normalised_markers(stacked_diff.placed.item)
+        for check_diff in list(stacked_diffs) + [
+                d for d in diffs if d.kind == "unchanged" and d.placed is not None]:
+            stale = normalised_markers(check_diff.placed.item)
             if previous_update_kind(stale) == "dropped":
-                remove_update_markers(stacked_diff.placed.item, stale)
+                remove_update_markers(check_diff.placed.item, stale)
 
     actionable = changed + added + removed
     if not actionable:
@@ -4064,19 +4199,40 @@ def run_update_workflow(
         if not dry_run:
             _save_manifest(None)
         _p("Done!", 1, 1)
-        return
+        return {
+            "mode": MODE_UPDATE,
+            "target": target_name,
+            "run_no": run_no,
+            "dry_run": dry_run,
+            "nothing_to_do": True,
+            "counts": dict(counts),
+            "tally": {},
+            "state": {},
+        }
 
     if dry_run:
         print("DRY RUN — nothing was changed. Untick 'Dry run' to apply this plan.")
         _p("Done!", 1, 1)
-        return
+        return {
+            "mode": MODE_UPDATE,
+            "target": target_name,
+            "run_no": run_no,
+            "dry_run": True,
+            "nothing_to_do": False,
+            "counts": dict(counts),
+            "tally": {},
+            "state": {},
+            "planned_changed": len(changed),
+            "planned_new": len(added),
+            "planned_dropped": len(removed),
+        }
 
     # ---- execute ----------------------------------------------------------
     if not project.SetCurrentTimeline(target):
         print("ERROR: could not make the target timeline current. AppendToTimeline "
               "always targets the current timeline, so this run would edit the "
               "wrong one. Aborting without changes.")
-        return
+        return None
 
     timeline_fps = None
     for getter, name in ((target, "timelineFrameRate"), (project, "timelineFrameRate")):
@@ -4087,9 +4243,9 @@ def run_update_workflow(
         if raw:
             try:
                 timeline_fps = float(raw)
+                break
             except (TypeError, ValueError):
                 timeline_fps = None
-            break
 
     timeline_start = 0
     start_getter = getattr(target, "GetStartFrame", None)
@@ -4176,57 +4332,74 @@ def run_update_workflow(
                          actual_start, actual_start + max(1, duration))
         return duration
 
-    def _accepted_for(clip_info, achieved_start, achieved_end):
+    def _accepted_for(clip_info, achieved_start, achieved_end,
+                      *, end_exclusive: bool = False):
         """The desired range, but only when the placement could not reach it."""
         if achieved_start is None or achieved_end is None:
             return (clip_info.start_frame, clip_info.end_frame)
+        cmp_end = achieved_end - 1 if end_exclusive else achieved_end
         if (abs(achieved_start - clip_info.start_frame) > UPDATE_CHANGE_TOLERANCE
-                or abs(achieved_end - clip_info.end_frame) > UPDATE_CHANGE_TOLERANCE):
+                or abs(cmp_end - clip_info.end_frame) > UPDATE_CHANGE_TOLERANCE):
             return (clip_info.start_frame, clip_info.end_frame)
         return None
 
-    def _annotate_new(item, clip_info):
+    def _annotate_new(item, clip_info, *, skip_existing_name: bool = False,
+                      existing_markers: Optional[dict] = None):
         """Duplicate/retime markers and imported names for a clip we just placed."""
         try:
             source_start = int(item.GetSourceStartFrame())
             duration = int(item.GetDuration())
         except Exception:
             return
+        markers_now = (existing_markers if existing_markers is not None
+                       else normalised_markers(item))
+        existing_names = {
+            str((m or {}).get("name") or "") for m in markers_now.values()
+        }
         if mark_duplicates and clip_info.duplicate_set_index is not None:
             color, text, note = build_duplicate_marker_text(clip_info)
-            frame = pick_marker_frame(source_start, duration,
-                                      normalised_markers(item), 0.25)
-            if frame >= 0:
-                try:
-                    item.AddMarker(frame, color, text, note, 1, "")
-                except Exception:
-                    pass
+            if text not in existing_names:
+                frame = pick_marker_frame(source_start, duration,
+                                          markers_now, 0.25)
+                if frame >= 0:
+                    try:
+                        if item.AddMarker(frame, color, text, note, 1, ""):
+                            markers_now[frame] = {"name": text}
+                    except Exception:
+                        pass
         if mark_retimed_clips and clip_info.is_retimed:
             text, note = build_retime_marker_text(clip_info)
-            frame = pick_marker_frame(source_start, duration,
-                                      normalised_markers(item), 0.5)
-            if frame >= 0:
+            if not any(n == text or n.startswith("Retimed")
+                       for n in existing_names):
+                frame = pick_marker_frame(source_start, duration,
+                                          markers_now, 0.5)
+                if frame >= 0:
+                    try:
+                        if item.AddMarker(frame, "Red", text, note, 1, ""):
+                            markers_now[frame] = {"name": text}
+                    except Exception:
+                        pass
+        if import_clip_names:
+            if clip_info.source_name and not skip_existing_name:
                 try:
-                    item.AddMarker(frame, "Red", text, note, 1, "")
+                    item.SetName(clip_info.source_name)
                 except Exception:
                     pass
-        if import_clip_names and clip_info.source_name:
-            try:
-                item.SetName(clip_info.source_name)
-            except Exception:
-                pass
             for version_name in clip_info.version_names or []:
                 try:
                     item.AddVersion(version_name, 0)
                 except Exception:
                     pass
             if clip_info.current_version_name:
-                try:
-                    item.SetCurrentVersion(clip_info.current_version_name, 0)
-                except Exception:
-                    pass
+                loader = getattr(item, "LoadVersionByName", None)
+                if callable(loader):
+                    try:
+                        loader(clip_info.current_version_name, 0)
+                    except Exception:
+                        pass
 
-    def _place_on_update_track(clip_info, kind, marker_name, note):
+    def _place_on_update_track(clip_info, kind, marker_name, note,
+                               restore_state=None, grade_source=None):
         track = _ensure_update_track()
         if track is None:
             return None
@@ -4244,15 +4417,65 @@ def run_update_workflow(
         if state_box["first_new_record"] is None:
             state_box["first_new_record"] = requested
         state_box["cursor"] = requested + max(1, duration)
-        _annotate_new(item, clip_info)
-        write_update_marker(item, kind, run_no, note, marker_name,
-                            _accepted_for(clip_info, achieved_start, achieved_end))
+        if restore_state is not None:
+            r_start = (achieved_start if achieved_start is not None
+                       else clip_info.start_frame)
+            r_end = ((achieved_end - 1) if achieved_end is not None
+                     else clip_info.end_frame)
+            restore_item_state(item, restore_state, r_start, r_end,
+                               UPDATE_MARKER_PREFIX)
+        if grade_source is not None:
+            copier = getattr(grade_source, "CopyGrades", None)
+            if callable(copier):
+                try:
+                    copier([item])
+                except Exception:
+                    pass
+        _annotate_new(
+            item, clip_info,
+            skip_existing_name=bool(restore_state and restore_state.name),
+            existing_markers=(normalised_markers(item)
+                              if restore_state is not None else None),
+        )
+        write_update_marker(
+            item, kind, run_no, note, marker_name,
+            _accepted_for(clip_info, achieved_start, achieved_end,
+                          end_exclusive=True))
         return item
 
     def _mark_in_place(placed, kind, marker_name, note):
+        remove_update_markers(placed.item, normalised_markers(placed.item))
         write_update_marker(placed.item, kind, run_no, note, marker_name)
 
-    def _shift_from(point: int, delta: int) -> bool:
+    def _rollback_shift(moved_items: list, delta: int, point_before: int) -> None:
+        """Undo a _shift_from move across the timeline and in-memory trackers."""
+        mover = getattr(target, "MoveItems", None)
+        if callable(mover) and moved_items:
+            for orig_start, other in sorted(moved_items, key=lambda pair: pair[0]):
+                try:
+                    mover([other], {"startFrame": orig_start}, False)
+                except Exception:
+                    pass
+        for track_bounds in occupancy.values():
+            for entry in track_bounds:
+                if entry[0] >= point_before + delta:
+                    entry[0] -= delta
+                    entry[1] -= delta
+        for other_diff in diffs:
+            other_placed = other_diff.placed
+            if (other_placed is not None
+                    and other_placed.record_start >= point_before + delta):
+                other_placed.record_start -= delta
+                other_placed.record_end -= delta
+        state_box["cursor"] -= delta
+        if (state_box["first_new_record"] is not None
+                and state_box["first_new_record"] >= point_before + delta):
+            state_box["first_new_record"] -= delta
+        state_box["shifts"] = max(0, state_box["shifts"] - 1)
+        state_box["shift_frames"] = max(0, state_box["shift_frames"] - delta)
+
+    def _shift_from(point: int, delta: int,
+                    moved_out: Optional[list] = None) -> bool:
         """Move everything starting at or after `point` right by `delta`.
 
         Every video and audio track moves together, so clips stacked above one
@@ -4267,6 +4490,7 @@ def run_update_workflow(
         mover = getattr(target, "MoveItems", None)
         if not callable(mover) or delta <= 0:
             return False
+        locked_getter = getattr(target, "GetIsTrackLocked", None)
         moving = []
         for kind in ("video", "audio"):
             try:
@@ -4274,6 +4498,14 @@ def run_update_workflow(
             except Exception:
                 count = 0
             for track in range(1, count + 1):
+                if callable(locked_getter):
+                    try:
+                        if locked_getter(kind, track):
+                            print(f"  Track {kind[0].upper()}{track} is locked; "
+                                  f"not shifting clips.")
+                            return False
+                    except Exception:
+                        pass
                 try:
                     items = target.GetItemListInTrack(kind, track) or []
                 except Exception:
@@ -4292,6 +4524,16 @@ def run_update_workflow(
                         return False
                     if start >= point:
                         moving.append((start, other))
+        for _s, other in moving:
+            for companion in linked_others(other):
+                try:
+                    c_start = int(companion.GetStart())
+                except Exception:
+                    return False
+                if c_start < point:
+                    print(f"  A linked item starts before frame {point}; "
+                          f"not shifting clips across a split sync pair.")
+                    return False
         if moving:
             leftmost = min(start for start, _other in moving)
             try:
@@ -4301,16 +4543,30 @@ def run_update_workflow(
                 done = False
             if not done:
                 return False
-            probe_start, probe = moving[0]
-            try:
-                landed = int(probe.GetStart())
-            except Exception:
-                landed = None
-            if landed != probe_start + delta:
-                print(f"  ERROR: asked Resolve to shift clips from frame {point} "
-                      f"by {delta}f, but one moved from {probe_start} to "
-                      f"{landed}. Check the timeline before going on.")
+            moved_ok = []
+            bad = []
+            for orig_start, other in moving:
+                try:
+                    landed = int(other.GetStart())
+                except Exception:
+                    landed = None
+                if landed != orig_start + delta:
+                    bad.append((orig_start, landed))
+                else:
+                    moved_ok.append((orig_start, other))
+            if bad:
+                first_orig, first_landed = bad[0]
+                print(f"  ERROR: asked Resolve to shift clips from frame "
+                      f"{point} by {delta}f, but one moved from {first_orig} "
+                      f"to {first_landed}. Rolling back partial shift.")
+                for orig_start, other in sorted(moved_ok, key=lambda p: p[0]):
+                    try:
+                        mover([other], {"startFrame": orig_start}, False)
+                    except Exception:
+                        pass
                 return False
+            if moved_out is not None:
+                moved_out.extend(moved_ok)
 
         for track_bounds in occupancy.values():
             for entry in track_bounds:
@@ -4339,9 +4595,13 @@ def run_update_workflow(
         """
         head_short = max(0, head_need - free_before)
         tail_short = max(0, tail_need - free_after)
-        if head_short and not _shift_from(placed.record_start, head_short):
+        head_moved: list = []
+        orig_point = placed.record_start
+        if head_short and not _shift_from(orig_point, head_short, head_moved):
             return False
         if tail_short and not _shift_from(placed.record_end, tail_short):
+            if head_short:
+                _rollback_shift(head_moved, head_short, orig_point)
             return False
         return True
 
@@ -4360,6 +4620,8 @@ def run_update_workflow(
             name = clip.name or "stacked clip"
             if not trim_api_available(item):
                 continue
+            if clip.source_end - clip.source_start < 1:
+                continue
             speed = item_speed_percent(item)
             if speed is not None and abs(speed - 100.0) > 0.01:
                 print(f"  '{name}' above '{label}' is retimed ({speed:g}%); "
@@ -4376,9 +4638,10 @@ def run_update_workflow(
                 continue
             free_before, free_after = compute_free_space(bounds, index,
                                                          timeline_start)
-            if linked_others(item):
+            s_linked = linked_others(item)
+            if s_linked:
                 # Its audio is trimmed with it and has neighbours of its own.
-                for other in linked_others(item):
+                for other in s_linked:
                     room = linked_item_room(target, other, timeline_start)
                     if room is None:
                         free_before = free_after = 0
@@ -4445,60 +4708,77 @@ def run_update_workflow(
                   + (f" - {short_head}f short at the head, {short_tail}f at "
                      f"the tail" if (short_head or short_tail) else ""))
 
-    def _lift(item, placed, label, linked, left, right, new_left,
-              new_right) -> Optional[int]:
-        """Move a boxed-in clip up to a track with room. Returns the track.
-
-        Measured on 21.2.0.6: SetPosition to another track keeps the grade and
-        the Fusion comps, and creates the track if it does not exist. It also
-        overwrites whatever is there, so the span is checked first. The lowest
-        track above the clip that is free wins; failing that, this run's update
-        track. With moveLinkedItems off, linked audio stays on its own track
-        and stays linked, so it is trimmed along afterwards as usual.
-        """
+    def _move_item_to_free_track(item, label, src_track, src_start, move_to,
+                                 need_start, need_end, min_track,
+                                 *, allow_update_track: bool = True) -> Optional[int]:
+        """Move `item` onto the lowest free non-locked track > `min_track`."""
         mover = getattr(item, "SetPosition", None)
         if not callable(mover):
             return None
+        locked_getter = getattr(target, "GetIsTrackLocked", None)
+        chosen = None
+        for track in sorted(t for t in occupancy if t > min_track):
+            if callable(locked_getter):
+                try:
+                    if locked_getter("video", track):
+                        continue
+                except Exception:
+                    pass
+            if span_is_free(occupancy[track], need_start, need_end):
+                chosen = track
+                break
+        if chosen is None:
+            if allow_update_track and state_box["track"] is None:
+                chosen = _ensure_update_track()
+            else:
+                chosen = add_update_track(target, track_name)
+                if chosen is not None:
+                    occupancy.setdefault(chosen, [])
+            if chosen is None or chosen <= min_track:
+                return None
+            if not span_is_free(occupancy.get(chosen, []), need_start, need_end):
+                return None
+
+        try:
+            moved = bool(mover({"trackIndex": chosen, "startFrame": move_to},
+                               False))
+        except Exception:
+            moved = False
+        landed_track = landed_start = None
+        if moved:
+            try:
+                landed_track = item.GetTrackTypeAndIndex()[1]
+                landed_start = int(item.GetStart())
+            except Exception:
+                landed_track = landed_start = None
+        if not moved or landed_track != chosen or landed_start != move_to:
+            print(f"  '{label}' could not be moved to V{chosen}; leaving it "
+                  f"where it is.")
+            if moved:
+                try:
+                    mover({"trackIndex": src_track, "startFrame": src_start},
+                          False)
+                except Exception:
+                    pass
+            return None
+        return chosen
+
+    def _lift(item, placed, label, linked, left, right, new_left,
+              new_right) -> Optional[tuple]:
+        """Move a boxed-in clip up a track; returns (track, move_to) or None."""
         move_to, need_start, need_end = plan_lift(
             placed.record_start, placed.record_end, left, right, new_left,
             new_right, timeline_start)
         if linked and move_to != placed.record_start:
             # The audio would have to shift too, and it has nowhere to go.
             return None
-
-        chosen = None
-        for track in sorted(t for t in occupancy if t > placed.track_index):
-            if span_is_free(occupancy[track], need_start, need_end):
-                chosen = track
-                break
+        chosen = _move_item_to_free_track(
+            item, label, placed.track_index, placed.record_start,
+            move_to, need_start, need_end, placed.track_index,
+            allow_update_track=True)
         if chosen is None:
-            had_track = state_box["track"] is not None
-            chosen = _ensure_update_track()
-            if chosen is None or chosen <= placed.track_index:
-                return None
-            if had_track and not span_is_free(occupancy[chosen], need_start,
-                                              need_end):
-                return None
-
-        try:
-            moved = bool(mover({"trackIndex": chosen, "startFrame": move_to},
-                               False))
-            landed_track = item.GetTrackTypeAndIndex()[1]
-            landed_start = int(item.GetStart())
-        except Exception:
-            moved = False
-            landed_track = landed_start = None
-        if not moved or landed_track != chosen or landed_start != move_to:
-            print(f"  '{label}' could not be moved to V{chosen}; leaving it "
-                  f"where it is.")
-            if moved:
-                try:
-                    mover({"trackIndex": placed.track_index,
-                           "startFrame": placed.record_start}, False)
-                except Exception:
-                    pass
             return None
-        return chosen
+        return (chosen, move_to)
 
     def _trim_in_place(diff, state, label, history) -> Optional[str]:
         """Trim the clip where it stands. Returns the outcome, or None to rebuild.
@@ -4538,11 +4818,21 @@ def run_update_workflow(
         free_before, free_after = compute_free_space(bounds, index, timeline_start)
         linked = linked_others(item)
 
+        def _linked_audio_fits() -> bool:
+            for other in linked:
+                room = linked_item_room(target, other, timeline_start)
+                if room is None or not fits_in_place(room[0], room[1], head_need,
+                                                     tail_need):
+                    return False
+            return True
+
         # No room where it stands: move the clip itself up a track and trim it
         # there, rather than leaving it and adding a second copy of the shot.
         # ...or, by choice, push the later clips right to open the gap, which
         # keeps everything on its own track and in order.
         lifted_to = None
+        lifted_start = placed.record_start
+        lifted_stacked: list = []
         shifted_by = 0
         if not fits_in_place(free_before, free_after, head_need, tail_need):
             frames_before = state_box["shift_frames"]
@@ -4556,18 +4846,112 @@ def run_update_workflow(
                     return None
                 free_before, free_after = compute_free_space(
                     bounds, index, timeline_start)
+                lifted_start = placed.record_start
                 made_room = made_room and fits_in_place(
                     free_before, free_after, head_need, tail_need)
             if not made_room:
-                lifted_to = _lift(item, placed, label, linked,
-                                  left, right, new_left, new_right)
-                if lifted_to is None:
+                if linked and not _linked_audio_fits():
+                    print(f"  '{label}' has no room on its linked audio track; "
+                          f"not lifting or trimming it.")
                     return None
+                lifted = _lift(item, placed, label, linked,
+                               left, right, new_left, new_right)
+                if lifted is None:
+                    return None
+                lifted_to, lifted_start = lifted
                 bounds.pop(index)
                 bounds = occupancy.setdefault(lifted_to, [])
                 index = None
+                # Also lift stacked clips above `placed` that now sit at or below
+                # `lifted_to`, preserving their relative vertical order above it.
+                base_shift = lifted_start - placed.record_start
+                top_track = lifted_to
+                for s_diff in sorted(stacked_by_base.get(id(placed), []),
+                                     key=lambda d: d.placed.track_index):
+                    s_clip = s_diff.placed
+                    s_old_track = s_clip.track_index
+                    s_old_start = s_clip.record_start
+                    s_old_end = s_clip.record_end
+                    s_dur = max(1, s_old_end - s_old_start)
+                    s_move_to = s_old_start + base_shift
+                    s_need_start = min(s_move_to, s_move_to + (new_left - left))
+                    s_need_end = max(s_move_to + s_dur,
+                                     s_move_to + s_dur - (new_right - right))
+                    if s_old_track > top_track and base_shift == 0:
+                        s_bounds = occupancy.setdefault(s_old_track, [])
+                        s_idx = occupancy_index(s_bounds, s_old_start)
+                        if s_idx >= 0:
+                            s_before, s_after = compute_free_space(
+                                s_bounds, s_idx, timeline_start)
+                            if fits_in_place(s_before, s_after,
+                                             max(0, left - new_left),
+                                             max(0, right - new_right)):
+                                top_track = s_old_track
+                                continue
+                    if linked_others(s_clip.item) and base_shift != 0:
+                        # Cannot shift audio cleanly when lifting stacked overlay.
+                        lifted_target = None
+                    else:
+                        lifted_target = _move_item_to_free_track(
+                            s_clip.item, s_clip.name or "stacked clip",
+                            s_old_track, s_old_start, s_move_to,
+                            s_need_start, s_need_end, top_track,
+                            allow_update_track=False)
+                    if lifted_target is None:
+                        for sc, old_t, old_s, old_e, new_t in reversed(lifted_stacked):
+                            try:
+                                sc.item.SetPosition(
+                                    {"trackIndex": old_t, "startFrame": old_s},
+                                    False)
+                            except Exception:
+                                pass
+                            nb = occupancy.setdefault(new_t, [])
+                            ni = occupancy_index(nb, sc.record_start)
+                            if ni >= 0:
+                                nb.pop(ni)
+                            insert_occupancy(occupancy.setdefault(old_t, []),
+                                             old_s, old_e)
+                            sc.track_index, sc.record_start, sc.record_end = (
+                                old_t, old_s, old_e)
+                        try:
+                            item.SetPosition({"trackIndex": placed.track_index,
+                                              "startFrame": placed.record_start},
+                                             False)
+                        except Exception:
+                            pass
+                        insert_occupancy(
+                            occupancy.setdefault(placed.track_index, []),
+                            placed.record_start, placed.record_end)
+                        return None
+                    s_bounds = occupancy.setdefault(s_old_track, [])
+                    s_idx = occupancy_index(s_bounds, s_old_start)
+                    if s_idx >= 0:
+                        s_bounds.pop(s_idx)
+                    s_new_end = s_move_to + s_dur
+                    insert_occupancy(occupancy.setdefault(lifted_target, []),
+                                     s_move_to, s_new_end)
+                    lifted_stacked.append(
+                        (s_clip, s_old_track, s_old_start, s_old_end,
+                         lifted_target))
+                    s_clip.track_index = lifted_target
+                    s_clip.record_start = s_move_to
+                    s_clip.record_end = s_new_end
+                    top_track = lifted_target
 
         def _put_back():
+            for sc, old_t, old_s, old_e, new_t in reversed(lifted_stacked):
+                try:
+                    sc.item.SetPosition({"trackIndex": old_t,
+                                         "startFrame": old_s}, False)
+                except Exception:
+                    pass
+                nb = occupancy.setdefault(new_t, [])
+                ni = occupancy_index(nb, sc.record_start)
+                if ni >= 0:
+                    nb.pop(ni)
+                insert_occupancy(occupancy.setdefault(old_t, []), old_s, old_e)
+                sc.track_index, sc.record_start, sc.record_end = (
+                    old_t, old_s, old_e)
             if lifted_to is None:
                 return
             try:
@@ -4580,14 +4964,11 @@ def run_update_workflow(
 
         # Linked audio is trimmed with the video, so it needs the same room on
         # its own track. Resolve would otherwise overwrite the neighbour there.
-        for other in linked:
-            room = linked_item_room(target, other, timeline_start)
-            if room is None or not fits_in_place(room[0], room[1], head_need,
-                                                 tail_need):
-                print(f"  '{label}' has room on its video track but not on its "
-                      f"linked audio track; not trimming it.")
-                _put_back()
-                return None
+        if not _linked_audio_fits():
+            print(f"  '{label}' has room on its video track but not on its "
+                  f"linked audio track; not trimming it.")
+            _put_back()
+            return None
 
         ok, achieved_start, achieved_end, why = apply_trim(
             item, left, right, new_left, new_right, old_src)
@@ -4603,9 +4984,15 @@ def run_update_workflow(
             new_start = int(item.GetStart())
             new_end = new_start + max(1, int(item.GetDuration()))
         except Exception:
-            new_start = placed.record_start - head_need
-            new_end = placed.record_end + tail_need
+            new_start = lifted_start + (new_left - left)
+            new_end = (lifted_start + (placed.record_end - placed.record_start)
+                       - (new_right - right))
         insert_occupancy(bounds, new_start, new_end)
+        old_track_index = placed.track_index
+        if lifted_to is not None:
+            placed.track_index = lifted_to
+        placed.record_start = new_start
+        placed.record_end = new_end
 
         remove_update_markers(item, state.markers)
         where = "" if lifted_to is None else f", moved to V{lifted_to}"
@@ -4622,8 +5009,9 @@ def run_update_workflow(
             state_box["lifted"] += 1
             # New shots queue up on the update track from this cursor; keep it
             # clear of anything a lifted clip now reaches.
-            state_box["cursor"] = max(state_box["cursor"], new_end)
-            print(f"  LIFTED '{label}' from V{placed.track_index} to "
+            if lifted_to == state_box["track"]:
+                state_box["cursor"] = max(state_box["cursor"], new_end)
+            print(f"  LIFTED '{label}' from V{old_track_index} to "
                   f"V{lifted_to} and trimmed it there: {old_src[0]}-{old_src[1]} "
                   f"-> {achieved_start}-{achieved_end}; grade and comps "
                   f"untouched.")
@@ -4653,20 +5041,6 @@ def run_update_workflow(
                            history)
             return "skipped"
 
-        loses_work = state.fusion_comp_count > 0 or len(state.version_names) > 1
-        if loses_work and protect_graded_clips:
-            print(f"  SKIP '{label}': rebuilding would lose "
-                  f"{state.fusion_comp_count} Fusion comp(s) and "
-                  f"{len(state.version_names)} colour version(s). Untick "
-                  f"'Protect clips with Fusion comps' to rebuild it anyway.")
-            _mark_in_place(placed, "manual", f"Needs manual update (run {run_no})",
-                           history)
-            return "skipped"
-        if loses_work:
-            print(f"  WARNING: '{label}' loses {state.fusion_comp_count} Fusion "
-                  f"comp(s) and {len(state.version_names)} colour version(s) — "
-                  f"they cannot survive a delete and re-append.")
-
         new_record, new_duration, head_need, tail_need = plan_rebuild_placement(
             placed.record_start, old_src, new_src)
 
@@ -4681,12 +5055,22 @@ def run_update_workflow(
         may_widen = fits_in_place(free_before, free_after, head_need, tail_need,
                                   REBUILD_FIT_SLACK)
 
+        if state.fusion_comp_count > 0 and protect_graded_clips:
+            print(f"  SKIP '{label}': item carries {state.fusion_comp_count} "
+                  f"Fusion comp(s) that cannot be preserved without an in-place "
+                  f"trim. Untick 'Update only: skip clips with grades, versions "
+                  f"or Fusion comps' to rebuild it anyway.")
+            _mark_in_place(placed, "manual", f"Needs manual update (run {run_no})",
+                           history)
+            return "skipped"
+
         if not fits:
             print(f"  '{label}' needs {head_need}f before and {tail_need}f after "
                   f"but has {free_before}f/{free_after}f — placing the updated "
                   f"version on the update track instead.")
             new_item = _place_on_update_track(
-                clip_info, diff.kind, f"Updated (moved, run {run_no})", history)
+                clip_info, diff.kind, f"Updated (moved, run {run_no})", history,
+                restore_state=state, grade_source=placed.item)
             if new_item is None:
                 return "failed"
             _mark_in_place(placed, "superseded", f"Superseded (run {run_no})",
@@ -4696,6 +5080,27 @@ def run_update_workflow(
                                f"{CHANGELOG_SEPARATOR}superseded by the updated "
                                f"copy on '{track_name}'"))
             return "superseded"
+
+        loses_work = (
+            state.has_grade
+            or state.fusion_comp_count > 0
+            or len(state.version_names) > 1
+            or len(state.remote_version_names) > 1
+        )
+        if loses_work and protect_graded_clips:
+            print(f"  SKIP '{label}': rebuilding would lose colour grade / "
+                  f"{state.fusion_comp_count} Fusion comp(s) / "
+                  f"{len(state.version_names)} colour version(s). Untick "
+                  f"'Update only: skip clips with grades, versions or Fusion comps' "
+                  f"to rebuild it anyway.")
+            _mark_in_place(placed, "manual", f"Needs manual update (run {run_no})",
+                           history)
+            return "skipped"
+        if loses_work:
+            print(f"  WARNING: '{label}' loses colour grade / "
+                  f"{state.fusion_comp_count} Fusion comp(s) / "
+                  f"{len(state.version_names)} colour version(s) — "
+                  f"they cannot survive a delete and re-append.")
 
         original_mpi = None
         try:
@@ -4729,7 +5134,7 @@ def run_update_workflow(
             back, back_status, _bs, _be = append_clip_with_slip_compensation(
                 media_pool, target, rollback, video_only=video_only,
                 track_index=placed.track_index, record_frame=placed.record_start,
-                timeline_fps=timeline_fps)
+                timeline_fps=timeline_fps, allow_widening=False)
             if back is None:
                 print(f"  ERROR: rollback ALSO failed for '{label}'. The clip is "
                       f"gone from the timeline. Re-add "
@@ -4738,7 +5143,7 @@ def run_update_workflow(
             else:
                 _record_placement(back, placed.track_index, placed.record_start)
                 restore_item_state(back, state, old_src[0], old_src[1],
-                                   UPDATE_MARKER_PREFIX)
+                                   skip_customdata_prefix=None)
             return "failed"
 
         _record_placement(item, placed.track_index, new_record)
@@ -4747,10 +5152,13 @@ def run_update_workflow(
         if restored["markers_dropped"]:
             print(f"  {restored['markers_dropped']} marker(s) on '{label}' fell "
                   f"outside the new range and were not restored.")
-        _annotate_new(item, clip_info)
+        _annotate_new(item, clip_info,
+                      skip_existing_name=bool(state.name),
+                      existing_markers=normalised_markers(item))
         write_update_marker(item, diff.kind, run_no, history,
                             f"Updated ({diff.kind}, run {run_no})",
-                            _accepted_for(clip_info, achieved_start, achieved_end))
+                            _accepted_for(clip_info, achieved_start, achieved_end,
+                                          end_exclusive=True))
         return diff.kind
 
     total_steps = len(changed) + len(added) + len(removed)
@@ -4785,6 +5193,7 @@ def run_update_workflow(
             previous_update_note(markers),
             f"{now_local}{CHANGELOG_SEPARATOR}run {run_no}"
             f"{CHANGELOG_SEPARATOR}no longer used in any source timeline")
+        remove_update_markers(diff.placed.item, markers)
         if write_update_marker(diff.placed.item, "dropped", run_no, note,
                                f"No longer used (run {run_no})"):
             tally["dropped"] += 1
@@ -4864,6 +5273,16 @@ def run_update_workflow(
         print("  Check the log above for the clips that failed.")
     _p("Done!", 1, 1)
     print("Done!")
+    return {
+        "mode": MODE_UPDATE,
+        "target": target_name,
+        "run_no": run_no,
+        "dry_run": False,
+        "nothing_to_do": False,
+        "counts": dict(counts),
+        "tally": dict(tally),
+        "state": dict(state_box),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -4881,7 +5300,8 @@ class ProgressUI:
 
     def __init__(self) -> None:
         try:
-            self.ui = fu.UIManager  # noqa: F821
+            self.fu = fu  # noqa: F821
+            self.ui = self.fu.UIManager
             self.disp = bmd.UIDispatcher(self.ui)  # noqa: F821
             self.win = self.disp.AddWindow({
                 "ID": "GenAllClipsProgress",
@@ -4931,7 +5351,7 @@ class ProgressUI:
 
     def _tick(self) -> None:
         try:
-            fusion = bmd.scriptapp("Fusion")  # noqa: F821
+            fusion = getattr(self, "fu", None)
             if fusion is not None:
                 fusion.Wait(0)
         except Exception:
@@ -4955,12 +5375,13 @@ def build_and_show_ui() -> Optional[dict]:
     # fu and bmd are pre-injected globals in Resolve's scripting environment
     ui = fu.UIManager  # noqa: F821
     disp = bmd.UIDispatcher(ui)  # noqa: F821
-    width, height = 560, 640
+    width, height = 560, 680
 
     # Look at the current timeline up front so update mode can say what it would
     # be updating, and offer the settings the timeline was last built with.
     target_label = "Update mode acts on the current timeline (none open)"
     recorded_settings: dict = {}
+    _manifest = None
     try:
         _project = resolve.GetProjectManager().GetCurrentProject()  # noqa: F821
         _target = _project.GetCurrentTimeline() if _project else None
@@ -4981,6 +5402,15 @@ def build_and_show_ui() -> Optional[dict]:
         else:
             target_label = (f"Update target: '{_name}' - not managed yet; pick a "
                             f"source that includes the current selection to adopt it")
+    has_manifest = bool(_manifest)
+
+    saved_prefs: dict = {}
+    try:
+        raw_prefs = fu.GetData(PREFS_KEY)  # noqa: F821
+        if isinstance(raw_prefs, dict):
+            saved_prefs = raw_prefs
+    except Exception:
+        saved_prefs = {}
 
     win = disp.AddWindow({
         "ID": "MyWin",
@@ -5013,7 +5443,7 @@ def build_and_show_ui() -> Optional[dict]:
             ]),
             ui.HGroup({"ID": "dst"}, [
                 ui.Label({"ID": "DstLabel", "Text": "New Timeline Name"}),
-                ui.TextEdit({
+                ui.LineEdit({
                     "ID": "DstTimelineName",
                     "Text": "All_Sources",
                     "PlaceholderText": "All_Sources",
@@ -5032,10 +5462,27 @@ def build_and_show_ui() -> Optional[dict]:
                     "ID": "ConnectionThresholdLabel",
                     "Text": "Connection Threshold (Frames)",
                 }),
-                ui.TextEdit({
+                ui.LineEdit({
                     "ID": "ConnectionThreshold",
-                    "Text": "25",
-                    "PlaceholderText": "25",
+                    "Text": str(DEFAULT_CONNECTION_THRESHOLD),
+                    "PlaceholderText": str(DEFAULT_CONNECTION_THRESHOLD),
+                }),
+            ]),
+            ui.HGroup({}, [
+                ui.Label({
+                    "ID": "pullHandlesLabel",
+                    "Text": "Pull Handles (Frames per side)",
+                }),
+                ui.SpinBox({
+                    "ID": "pullHandles",
+                    "Minimum": 0,
+                    "Maximum": 500,
+                    "Value": DEFAULT_PULL_HANDLES,
+                    "ToolTip": (
+                        "Extra head/tail handles (in frames per side) to include "
+                        "around every shot's merged source range, clamped to "
+                        "available media bounds."
+                    ),
                 }),
             ]),
             ui.CheckBox({"ID": "includeDisabledItems", "Text": "Include Disabled Clips"}),
@@ -5130,7 +5577,7 @@ def build_and_show_ui() -> Optional[dict]:
             }),
             ui.CheckBox({
                 "ID": "protectGradedClips",
-                "Text": "Update only: skip clips with Fusion comps or extra colour versions",
+                "Text": "Update only: skip clips with grades, versions or Fusion comps",
                 "Checked": True,
                 "ToolTip": (
                     "On Resolve 21.1.2 and later a changed clip is trimmed in "
@@ -5139,10 +5586,10 @@ def build_and_show_ui() -> Optional[dict]:
                     "It applies when a clip cannot be trimmed - an older "
                     "Resolve, a retimed clip, or a trim Resolve refuses - and "
                     "has to be deleted and re-appended instead. Its name, "
-                    "colour, flags and markers are put back, but its grade "
-                    "and Fusion comps cannot be.\n\n"
-                    "When ON (default): such a clip carrying a Fusion comp or "
-                    "more than one colour version is left alone and marked "
+                    "colour, flags and markers are put back, but its grade, "
+                    "extra versions and Fusion comps cannot be.\n\n"
+                    "When ON (default): such a clip carrying a grade, Fusion "
+                    "comp or extra colour version is left alone and marked "
                     "for manual attention instead.\n\n"
                     "When OFF: it is rebuilt anyway and that work is lost."
                 ),
@@ -5187,23 +5634,24 @@ def build_and_show_ui() -> Optional[dict]:
 
     itm = win.GetItems()
 
-    # Populate combo boxes
-    itm["mode"].AddItem(MODE_CREATE)
-    itm["mode"].AddItem(MODE_UPDATE)
+    mode_items = [MODE_CREATE, MODE_UPDATE]
+    source_items = [label for label, _value in SOURCE_MODES]
+    room_items = [label for label, _value in ROOM_MODES]
+    selection_items = ["Current Selection", "Current Bin"]
+    sorting_items = [
+        "Source Name", "Source Inpoint", "Inpoint on Timeline", "Reel Name", "None"
+    ]
 
-    for label, _value in SOURCE_MODES:
+    for item_label in mode_items:
+        itm["mode"].AddItem(item_label)
+    for label in source_items:
         itm["sourceTimelines"].AddItem(label)
-    for label, _value in ROOM_MODES:
+    for label in room_items:
         itm["makeRoom"].AddItem(label)
-
-    itm["selectionMethod"].AddItem("Current Selection")
-    itm["selectionMethod"].AddItem("Current Bin")
-
-    itm["sortingMethod"].AddItem("Source Name")
-    itm["sortingMethod"].AddItem("Source Inpoint")
-    itm["sortingMethod"].AddItem("Inpoint on Timeline")
-    itm["sortingMethod"].AddItem("Reel Name")
-    itm["sortingMethod"].AddItem("None")
+    for label in selection_items:
+        itm["selectionMethod"].AddItem(label)
+    for label in sorting_items:
+        itm["sortingMethod"].AddItem(label)
 
     def _set(widget_id: str, attr: str, value) -> None:
         """UIManager silently ignores some properties on some builds."""
@@ -5211,6 +5659,49 @@ def build_and_show_ui() -> Optional[dict]:
             setattr(itm[widget_id], attr, value)
         except Exception:
             pass
+
+    def _set_combo(widget_id: str, target_text: str, items_list: list) -> None:
+        if target_text in items_list:
+            _set(widget_id, "CurrentIndex", items_list.index(target_text))
+
+    # Restore saved preferences first, then apply timeline-context auto-defaults.
+    if "dst_timeline_name" in saved_prefs:
+        _set("DstTimelineName", "Text", str(saved_prefs["dst_timeline_name"]))
+    if "connection_threshold" in saved_prefs:
+        _set("ConnectionThreshold", "Text",
+             str(max(0, int(saved_prefs["connection_threshold"]))))
+    if "pull_handles" in saved_prefs:
+        _set("pullHandles", "Value", max(0, int(saved_prefs["pull_handles"])))
+    if "selection_method" in saved_prefs:
+        _set_combo("selectionMethod", saved_prefs["selection_method"],
+                   selection_items)
+    if "sorting_method" in saved_prefs:
+        _set_combo("sortingMethod", saved_prefs["sorting_method"],
+                   sorting_items)
+    if "make_room_label" in saved_prefs:
+        _set_combo("makeRoom", saved_prefs["make_room_label"], room_items)
+    for widget_id, pref_key in (
+        ("includeDisabledItems", "allow_disabled_clips"),
+        ("videoOnly", "video_only"),
+        ("markDuplicates", "mark_duplicates"),
+        ("markRetimedClips", "mark_retimed_clips"),
+        ("useXmlRetime", "use_xml_retime"),
+        ("importClipNames", "import_clip_names"),
+        ("preserveTrackLayout", "preserve_track_layout"),
+        ("mergeBySourceFile", "merge_by_source_file"),
+        ("syncStacked", "sync_stacked"),
+        ("protectGradedClips", "protect_graded_clips"),
+        ("dryRun", "dry_run"),
+    ):
+        if pref_key in saved_prefs:
+            _set(widget_id, "Checked", bool(saved_prefs[pref_key]))
+
+    if has_manifest:
+        _set_combo("mode", MODE_UPDATE, mode_items)
+        _set_combo("sourceTimelines", SOURCE_MODES[0][0], source_items)
+    else:
+        _set_combo("mode", MODE_CREATE, mode_items)
+        _set_combo("sourceTimelines", SOURCE_MODES[1][0], source_items)
 
     prefilled = {"done": False}
 
@@ -5230,8 +5721,14 @@ def build_and_show_ui() -> Optional[dict]:
             prefilled["done"] = True
             threshold_value = str(recorded_settings.get(
                 "connection_threshold", DEFAULT_CONNECTION_THRESHOLD))
-            _set("ConnectionThreshold", "PlainText", threshold_value)
             _set("ConnectionThreshold", "Text", threshold_value)
+            _set("ConnectionThreshold", "PlainText", threshold_value)
+            if "pull_handles" in recorded_settings:
+                try:
+                    _set("pullHandles", "Value",
+                         max(0, int(recorded_settings["pull_handles"])))
+                except (TypeError, ValueError):
+                    pass
             for widget_id, key in (
                 ("includeDisabledItems", "allow_disabled_clips"),
                 ("videoOnly", "video_only"),
@@ -5254,24 +5751,41 @@ def build_and_show_ui() -> Optional[dict]:
     if not run_export["value"]:
         return None
 
-    timeline_name = itm["DstTimelineName"].PlainText.strip() or "All_Sources"
+    def _read_text(widget_id: str, default: str = "") -> str:
+        w = itm[widget_id]
+        for attr in ("Text", "PlainText"):
+            try:
+                val = getattr(w, attr, None)
+            except Exception:
+                val = None
+            if val is not None:
+                return str(val)
+        return default
 
-    threshold_text = itm["ConnectionThreshold"].PlainText
+    timeline_name = _read_text("DstTimelineName", "All_Sources").strip() or "All_Sources"
+
+    threshold_text = _read_text("ConnectionThreshold", str(DEFAULT_CONNECTION_THRESHOLD))
     try:
-        threshold = int(threshold_text)
+        threshold = max(0, int(threshold_text))
     except (ValueError, TypeError):
         threshold = DEFAULT_CONNECTION_THRESHOLD
+
+    try:
+        pull_handles = max(0, int(itm["pullHandles"].Value))
+    except (ValueError, TypeError, AttributeError):
+        pull_handles = DEFAULT_PULL_HANDLES
 
     source_label = itm["sourceTimelines"].CurrentText
     source_mode = dict(SOURCE_MODES).get(source_label, "Recorded")
 
-    return {
+    result = {
         "mode": itm["mode"].CurrentText,
         "source_selection_mode": source_mode,
         "dst_timeline_name": timeline_name,
         "selection_method": itm["selectionMethod"].CurrentText,
         "sorting_method": itm["sortingMethod"].CurrentText,
         "connection_threshold": threshold,
+        "pull_handles": pull_handles,
         "allow_disabled_clips": itm["includeDisabledItems"].Checked,
         "video_only": itm["videoOnly"].Checked,
         "mark_duplicates": itm["markDuplicates"].Checked,
@@ -5285,6 +5799,143 @@ def build_and_show_ui() -> Optional[dict]:
         "sync_stacked": itm["syncStacked"].Checked,
         "dry_run": itm["dryRun"].Checked,
     }
+    try:
+        prefs_to_save = dict(result)
+        prefs_to_save["make_room_label"] = itm["makeRoom"].CurrentText
+        fu.SetData(PREFS_KEY, prefs_to_save)  # noqa: F821
+    except Exception:
+        pass
+    return result
+
+
+def show_summary_ui(summary: dict, log_text: str) -> None:
+    """Display a scrollable post-run summary dialog with TXT/CSV report export."""
+    ui = fu.UIManager  # noqa: F821
+    disp = bmd.UIDispatcher(ui)  # noqa: F821
+
+    mode = summary.get("mode", "")
+    target = summary.get("target", "timeline")
+    headline = f"{mode} — '{target}'"
+    if summary.get("dry_run"):
+        headline += " (DRY RUN)"
+    elif summary.get("nothing_to_do"):
+        headline += " (No changes needed)"
+
+    report_lines = [headline]
+    if "counts" in summary and isinstance(summary["counts"], dict):
+        for k, v in summary["counts"].items():
+            report_lines.append(f"  plan {k}: {v}")
+    if "tally" in summary and isinstance(summary["tally"], dict):
+        for k, v in summary["tally"].items():
+            report_lines.append(f"  applied {k}: {v}")
+    for key in ("placed", "total_requested", "duplicates", "retime_count",
+                "unfixed_slip"):
+        if key in summary:
+            report_lines.append(f"  {key}: {summary[key]}")
+    full_report = "\n".join(report_lines) + "\n\n" + (log_text or "")
+
+    win = disp.AddWindow({
+        "ID": "SummaryWin",
+        "WindowTitle": "Generate All Clips Timeline PRO — Run Summary",
+        "Geometry": [140, 140, 680, 480],
+        "Spacing": 8,
+    }, [
+        ui.VGroup({"ID": "root"}, [
+            ui.Label({"ID": "headlineLabel", "Text": headline}),
+            ui.TextEdit({
+                "ID": "logView",
+                "Text": full_report,
+                "PlainText": full_report,
+                "ReadOnly": True,
+                "LineWrapMode": "NoWrap",
+            }),
+            ui.HGroup({"ID": "buttons", "Weight": 0}, [
+                ui.Button({"ID": "saveTxtButton", "Text": "Save TXT..."}),
+                ui.Button({"ID": "saveCsvButton", "Text": "Save CSV..."}),
+                ui.HGap(0, 1),
+                ui.Button({"ID": "closeButton", "Text": "Close"}),
+            ]),
+        ]),
+    ])
+
+    def _safe_name(name: str) -> str:
+        return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_"
+                       for ch in str(name)) or "all_clips"
+
+    def on_save_txt(ev):
+        try:
+            default_path = os.path.join(
+                os.path.expanduser("~"), f"{_safe_name(target)}_report.txt")
+            path = fu.RequestFile(  # noqa: F821
+                os.path.dirname(default_path), os.path.basename(default_path),
+                {"FReqB_Saving": True})
+            if path:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(full_report)
+        except Exception as exc:
+            print(f"Could not save TXT report: {exc}")
+
+    def on_save_csv(ev):
+        try:
+            default_path = os.path.join(
+                os.path.expanduser("~"), f"{_safe_name(target)}_report.csv")
+            path = fu.RequestFile(  # noqa: F821
+                os.path.dirname(default_path), os.path.basename(default_path),
+                {"FReqB_Saving": True})
+            if path:
+                with open(path, "w", encoding="utf-8", newline="") as fh:
+                    writer = csv.writer(fh)
+                    writer.writerow(["section", "metric", "value"])
+                    writer.writerow(["meta", "mode", mode])
+                    writer.writerow(["meta", "target", target])
+                    for section in ("counts", "tally", "state"):
+                        block = summary.get(section)
+                        if isinstance(block, dict):
+                            for k, v in block.items():
+                                writer.writerow([section, k, v])
+                    for key in ("run_no", "dry_run", "nothing_to_do", "placed",
+                                "total_requested", "duplicates", "retime_count",
+                                "unfixed_slip"):
+                        if key in summary:
+                            writer.writerow(["meta", key, summary[key]])
+        except Exception as exc:
+            print(f"Could not save CSV report: {exc}")
+
+    def on_close(ev):
+        disp.ExitLoop()
+
+    win.On.SummaryWin.Close = on_close
+    win.On.closeButton.Clicked = on_close
+    win.On.saveTxtButton.Clicked = on_save_txt
+    win.On.saveCsvButton.Clicked = on_save_csv
+
+    win.Show()
+    disp.RunLoop()
+    win.Hide()
+
+
+class _TeeStream:
+    """Mirror stdout writes to both the original console and a StringIO buffer."""
+
+    def __init__(self, primary, mirror: io.StringIO) -> None:
+        self.primary = primary
+        self.mirror = mirror
+
+    def write(self, data: str) -> int:
+        self.mirror.write(data)
+        if self.primary is not None:
+            try:
+                return self.primary.write(data)
+            except Exception:
+                pass
+        return len(data)
+
+    def flush(self) -> None:
+        if self.primary is not None:
+            try:
+                self.primary.flush()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -5304,24 +5955,38 @@ def main():
         "import_clip_names", "merge_by_source_file",
     )
 
+    log_buf = io.StringIO()
+    tee = _TeeStream(sys.stdout, log_buf)
+    summary = None
     progress = ProgressUI()
     try:
-        if mode == MODE_UPDATE:
-            call = {key: params[key] for key in shared}
-            call["source_selection_mode"] = params["source_selection_mode"]
-            call["protect_graded_clips"] = params["protect_graded_clips"]
-            call["make_room"] = params["make_room"]
-            call["sync_stacked"] = params["sync_stacked"]
-            call["dry_run"] = params["dry_run"]
-            run_update_workflow(progress=progress, **call)
-        else:
-            call = {key: params[key] for key in shared}
-            call["dst_timeline_name"] = params["dst_timeline_name"]
-            call["sorting_method"] = params["sorting_method"]
-            call["preserve_track_layout"] = params["preserve_track_layout"]
-            run_workflow(progress=progress, **call)
+        with contextlib.redirect_stdout(tee):
+            if mode == MODE_UPDATE:
+                call = {key: params[key] for key in shared}
+                call["source_selection_mode"] = params["source_selection_mode"]
+                call["protect_graded_clips"] = params["protect_graded_clips"]
+                call["make_room"] = params["make_room"]
+                call["sync_stacked"] = params["sync_stacked"]
+                call["dry_run"] = params["dry_run"]
+                call["pull_handles"] = params.get(
+                    "pull_handles", DEFAULT_PULL_HANDLES)
+                summary = run_update_workflow(progress=progress, **call)
+            else:
+                call = {key: params[key] for key in shared}
+                call["dst_timeline_name"] = params["dst_timeline_name"]
+                call["sorting_method"] = params["sorting_method"]
+                call["preserve_track_layout"] = params["preserve_track_layout"]
+                call["pull_handles"] = params.get(
+                    "pull_handles", DEFAULT_PULL_HANDLES)
+                summary = run_workflow(progress=progress, **call)
     finally:
         progress.close()
+
+    if isinstance(summary, dict):
+        try:
+            show_summary_ui(summary, log_buf.getvalue())
+        except Exception:
+            pass
 
 
 main()

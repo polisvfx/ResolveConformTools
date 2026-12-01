@@ -159,7 +159,8 @@ def no_overlaps(timeline):
 GRADE = {"NodeIndex": "1", "Slope": "1.4 0.8 0.9", "Offset": "0.02 0 -0.02",
          "Power": "1.1 1 0.9", "Saturation": "0.6"}
 VIDEO_ONLY = os.environ.get("RCT_VIDEO_ONLY") == "1"
-print(f"  video only: {VIDEO_ONLY}", flush=True)
+MAKE_ROOM = os.environ.get("RCT_MAKE_ROOM", "shift")
+print(f"  video only: {VIDEO_ONLY}  make_room: {MAKE_ROOM}", flush=True)
 SETTINGS = dict(selection_method="Current Bin", connection_threshold=25,
                 allow_disabled_clips=False, video_only=VIDEO_ONLY,
                 mark_duplicates=True, mark_retimed_clips=True,
@@ -167,9 +168,11 @@ SETTINGS = dict(selection_method="Current Bin", connection_threshold=25,
                 merge_by_source_file=True)
 
 media_dir = tempfile.mkdtemp(prefix="rct_upd_media_")
+ext = os.path.splitext(media_src)[1] or ".mov"
+name_a, name_b, name_c = (f"shotA{ext}", f"shotB{ext}", f"shotC{ext}")
 paths = []
 for shot in ("shotA", "shotB", "shotC"):
-    path = os.path.join(media_dir, f"{shot}.mov")
+    path = os.path.join(media_dir, f"{shot}{ext}")
     shutil.copyfile(media_src, path)
     paths.append(path)
 
@@ -192,7 +195,7 @@ try:
     project.SetCurrentTimeline(src_tl)
     t0 = src_tl.GetStartFrame()
     rec = t0
-    for name in ("shotA.mov", "shotB.mov", "shotC.mov"):
+    for name in (name_a, name_b, name_c):
         pool.AppendToTimeline([{"mediaPoolItem": clips[name], "startFrame": 100,
                                 "endFrame": 200, "recordFrame": rec}])
         rec += 100
@@ -204,11 +207,10 @@ try:
     allc = project.GetCurrentTimeline()
     check("create built All_Clips", allc.GetName() if allc else None, "All_Clips")
     placed = by_name(allc)
-    check("one clip per shot", sorted(placed), ["shotA.mov", "shotB.mov",
-                                                "shotC.mov"])
-    item_a = placed["shotA.mov"][0][1]
-    item_b = placed["shotB.mov"][0][1]
-    item_c = placed["shotC.mov"][0][1]
+    check("one clip per shot", sorted(placed), sorted([name_a, name_b, name_c]))
+    item_a = placed[name_a][0][1]
+    item_b = placed[name_b][0][1]
+    item_c = placed[name_c][0][1]
     print(f"  created: " + ", ".join(
         f"{n} rec {int(i.GetStart())}+{int(i.GetDuration())} "
         f"src {i.GetSourceStartFrame()}"
@@ -238,12 +240,12 @@ try:
     s_items = {i.GetMediaPoolItem().GetName(): i
                for i in src_tl.GetItemListInTrack("video", 1)}
     # Gaps first so the source trims themselves have room.
-    src_tl.MoveItems([s_items["shotC.mov"]], {"startFrame": t0 + 400})
-    src_tl.MoveItems([s_items["shotB.mov"]], {"startFrame": t0 + 200})
-    src_tl.MoveItems([s_items["shotA.mov"]], {"startFrame": t0 + 50})
-    a_ok = s_items["shotA.mov"].SetLeftOffset(s_items["shotA.mov"].GetLeftOffset() - 20)
-    b_ok = s_items["shotB.mov"].SetRightOffset(s_items["shotB.mov"].GetRightOffset() + 30)
-    c_ok = s_items["shotC.mov"].SetRightOffset(s_items["shotC.mov"].GetRightOffset() - 40)
+    src_tl.MoveItems([s_items[name_c]], {"startFrame": t0 + 400})
+    src_tl.MoveItems([s_items[name_b]], {"startFrame": t0 + 200})
+    src_tl.MoveItems([s_items[name_a]], {"startFrame": t0 + 50})
+    a_ok = s_items[name_a].SetLeftOffset(s_items[name_a].GetLeftOffset() - 20)
+    b_ok = s_items[name_b].SetRightOffset(s_items[name_b].GetRightOffset() + 30)
+    c_ok = s_items[name_c].SetRightOffset(s_items[name_c].GetRightOffset() - 40)
     check("source edit changed (A head +20, B tail -30, C tail +40)",
           (a_ok, b_ok, c_ok), (True, True, True))
 
@@ -251,17 +253,19 @@ try:
     project.SetCurrentTimeline(allc)
     log = run_quiet(S["run_update_workflow"], source_selection_mode="Recorded",
                     protect_graded_clips=True, dry_run=False,
+                    make_room=MAKE_ROOM,
                     **{k: v for k, v in SETTINGS.items()})
     print("  --- update log (trim lines) ---")
     for line in log.splitlines():
-        if any(k in line for k in ("TRIMMED", "SKIP", "ERROR", "WARNING",
+        if any(k in line for k in ("TRIMMED", "LIFTED", "SKIP", "ERROR", "WARNING",
                                    "could not", "trimmed in", "placing")):
             print("   " + line.strip())
 
     resolve.OpenPage("color")   # ExportLUT answers nothing from the Edit page
     after = by_name(allc)
-    b_now = [i for _t, i in after["shotB.mov"] if i.GetUniqueId() == uid_b]
-    c_now = [i for _t, i in after["shotC.mov"] if i.GetUniqueId() == uid_c]
+    a_now = [i for _t, i in after[name_a] if i.GetUniqueId() == uid_a]
+    b_now = [i for _t, i in after[name_b] if i.GetUniqueId() == uid_b]
+    c_now = [i for _t, i in after[name_c] if i.GetUniqueId() == uid_c]
     check("B is the same item (trimmed, not rebuilt)", len(b_now), 1)
     check("C is the same item (trimmed, not rebuilt)", len(c_now), 1)
     if b_now:
@@ -279,26 +283,33 @@ try:
         c_audio = S["linked_others"](c)
         check("C's linked audio was trimmed with it",
               [int(a.GetDuration()) for a in c_audio], [dur_c + 40] * len(c_audio))
-    # A starts the timeline, so its head has nowhere to grow. Video only: the
-    # updated copy goes to the update track and the original stays. With linked
-    # audio that copy is not an option either (an append gives no control over
-    # which audio track it lands on), so it is left for a manual update.
-    a_items = after["shotA.mov"]
-    if VIDEO_ONLY:
-        check("A (boxed in) got a copy on the update track, original untouched",
+    a_items = after[name_a]
+    if MAKE_ROOM == "shift":
+        check("A is the same item (trimmed after shifting later clips)", len(a_now), 1)
+        check("A gained 20 frames in place on V1",
               sorted((t, int(i.GetDuration())) for t, i in a_items),
-              [(1, dur_a), (2, dur_a + 20)])
+              [(1, dur_a + 20)])
+        if a_now and not VIDEO_ONLY:
+            a_audio = S["linked_others"](a_now[0])
+            check("A's linked audio was trimmed with it",
+                  [int(a.GetDuration()) for a in a_audio],
+                  [dur_a + 20] * len(a_audio))
+    elif VIDEO_ONLY:
+        check("A (boxed in, lift) trimmed or copied cleanly",
+              sorted((t, int(i.GetDuration())) for t, i in a_items),
+              [(2, dur_a + 20)])
     else:
-        check("A (boxed in, linked audio) is left in place for a manual update",
+        check("A (boxed in, linked audio, lift) is left in place for a manual update",
               [(t, int(i.GetDuration())) for t, i in a_items], [(1, dur_a)])
         check("the log marks A for manual attention",
-              "SKIP 'shotA.mov'" in log)
+              f"SKIP '{name_a}'" in log)
     check("nothing overlaps on any track", no_overlaps(allc))
 
     log2 = run_quiet(S["run_update_workflow"], source_selection_mode="Recorded",
                      protect_graded_clips=True, dry_run=False,
+                     make_room=MAKE_ROOM,
                      **{k: v for k, v in SETTINGS.items()})
-    if VIDEO_ONLY:
+    if MAKE_ROOM == "shift" or VIDEO_ONLY:
         check("an immediate second update has nothing to do",
               "Nothing to do" in log2)
     else:

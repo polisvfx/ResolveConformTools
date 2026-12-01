@@ -101,7 +101,9 @@ class Item:
 
     def __init__(self, mpi, source_start, source_end, record_start, track=1,
                  name=None, fusion_comps=0, versions=None, linked=0,
-                 color=None, flags=None, enabled=True, reported_end=None):
+                 color=None, flags=None, enabled=True, reported_end=None,
+                 current_version=None, remote_versions=None,
+                 node_graph=None, cdl=None):
         Item._seq += 1
         self.uid = f"item{Item._seq}"
         self.mpi = mpi
@@ -118,10 +120,15 @@ class Item:
         self.markers = {}
         self.fusion_comps = fusion_comps
         self.versions = list(versions or [])
+        self.remote_versions = list(remote_versions or [])
+        self.current_version = current_version
         self.linked = linked
         self.color = color
         self.flags = list(flags or [])
         self.enabled = enabled
+        self._node_graph = node_graph
+        self._cdl = cdl
+        self.copied_to = []
 
     # --- geometry ---
     def GetSourceStartFrame(self):
@@ -175,14 +182,34 @@ class Item:
         return self.fusion_comps
 
     def GetVersionNameList(self, version_type):
-        return list(self.versions)
+        if version_type == 0:
+            return list(self.versions)
+        return list(self.remote_versions)
+
+    def GetCurrentVersion(self):
+        name = self.current_version or (self.versions[0] if self.versions else "Version 1")
+        return {"versionName": name, "versionType": 0}
 
     def AddVersion(self, name, version_type):
         self.versions.append(name)
         return True
 
-    def SetCurrentVersion(self, name, version_type):
+    def LoadVersionByName(self, name, version_type):
+        self.current_version = name
         return True
+
+    def GetType(self):
+        return "video"
+
+    def CopyGrades(self, items):
+        self.copied_to.extend(items or [])
+        return True
+
+    def GetNodeGraph(self):
+        return self._node_graph
+
+    def GetCDL(self, *args):
+        return self._cdl
 
     def GetLinkedItems(self):
         # 21.2.0.6 lists only the OTHER linked items, not the item itself.
@@ -216,6 +243,8 @@ class Timeline:
         self.start_frame = start_frame
         self.markers = {}
         self.track_names = {}
+        self.tracks_enabled = {}
+        self.tracks_locked = {}
         self.mpi = mpi
 
     def GetName(self):
@@ -254,6 +283,12 @@ class Timeline:
 
     def GetTrackName(self, track_type, index):
         return self.track_names.get(index, f"Video {index}")
+
+    def GetIsTrackEnabled(self, track_type, index):
+        return self.tracks_enabled.get((track_type, index), True)
+
+    def GetIsTrackLocked(self, track_type, index):
+        return self.tracks_locked.get((track_type, index), False)
 
     def DeleteClips(self, items, ripple=False):
         for item in items:
@@ -821,6 +856,7 @@ UI_RESULT = {
     "selection_method": "Current Selection",
     "sorting_method": "Source Name",
     "connection_threshold": 25,
+    "pull_handles": 0,
     "allow_disabled_clips": False,
     "video_only": True,
     "mark_duplicates": True,
@@ -1955,14 +1991,17 @@ check("the shots either side did not move - the gaps stay",
       (a.record_start, c.record_start, b.record_start - a.GetEnd(),
        c.record_start - b.GetEnd()), (86400, 86602, 20, 30))
 
-# -- moving the shot up a track leaves the plate trimmed in place -------------
+# -- moving the shot up a track also lifts its plate above it ----------------
 res, project, dest, plate = stacked_world(GROWN)
 a, b, c = dest.tracks[1]
-run_update(load(res), make_room="lift")
-check("with 'move up a track' the shot goes above its plate", b.track, 3)
-check("and the plate still grew with it, in sync",
+mod = load(res)
+run_update(mod, make_room="lift")
+check("with 'move up a track' the shot goes above its plate's old track", b.track, 3)
+check("and the plate lifts above it and grows in sync",
       (plate.track, plate.source_start, plate.source_end, plate.record_start),
-      (2, 980, 1140, b.record_start))
+      (4, 980, 1140, b.record_start))
+check_true("so an immediate re-run still sees the plate as stacked",
+           "Nothing to do" in run_update(mod, source_selection_mode="Recorded"))
 
 del Timeline.MoveItems
 for _name in LIFT_API:
@@ -2117,6 +2156,334 @@ _mod, log, built = create_once(res, project)
 check("a head handle past frame 0 is clamped",
       [(i.source_start, i.source_end) for i in built.all_items()], [(0, 99)])
 check_true("and reported as short", "clamped at the media's edge" in log)
+
+
+# ---------------------------------------------------------------------------
+# 3.4: fixes and new conform features
+# ---------------------------------------------------------------------------
+
+print("\n== 3.4 fixes and features ==")
+
+# -- 1. _accepted_for inclusive/exclusive boundary on new shots ----------------
+res, project, dest, src = build_world(
+    {"shot_a": [(100, 199)], "shot_b": [(300, 399)]},
+    [make_dest("shot_a", (100, 199), 86400)])
+mod = load(res)
+run_update(mod)
+placed_new = [i for i in dest.all_items() if i.mpi.GetName() == "shot_b"][0]
+check("exact exclusive-end placement does not write a spurious accepted range",
+      mod.read_accepted_range(mod.normalised_markers(placed_new)),
+      (None, None))
+
+# -- 2. widening recordFrame shifts left when head is widened ------------------
+res, project, dest, src = build_world({}, [])
+mod = load(res)
+slip_mpi = MPI("shot_slip", "mid_slip", "/vol/slip.mov")
+slip_ci = mod.ClipInfo(media_pool_item=slip_mpi, start_frame=100, end_frame=199)
+_orig_append_ref = MediaPool.AppendToTimeline
+_append_attempt = [0]
+
+
+def _slipping_append(self, clip_infos):
+    _append_attempt[0] += 1
+    if _append_attempt[0] == 1:
+        # First placement slips head +1 -> triggers retry
+        info = dict(clip_infos[0])
+        self.append_calls.append(dict(info))
+        item = Item(info["mediaPoolItem"], info["startFrame"] + 1,
+                    info["endFrame"] - 1, info.get("recordFrame", 90000),
+                    info.get("trackIndex", 1), reported_end=info["endFrame"])
+        self.project.current.tracks.setdefault(item.track, []).append(item)
+        return [item]
+    if _append_attempt[0] == 2:
+        # Retry still slips head +1 (past MAX_RETRIES -> triggers widening)
+        info = dict(clip_infos[0])
+        self.append_calls.append(dict(info))
+        item = Item(info["mediaPoolItem"], 101, 199,
+                    info.get("recordFrame", 90000),
+                    info.get("trackIndex", 1), reported_end=200)
+        self.project.current.tracks.setdefault(item.track, []).append(item)
+        return [item]
+    return _orig_append_ref(self, clip_infos)
+
+
+MediaPool.AppendToTimeline = _slipping_append
+try:
+    w_item, w_status, _ws, _we = mod.append_clip_with_slip_compensation(
+        project.media_pool, dest, slip_ci, video_only=True,
+        track_index=1, record_frame=90000, allow_widening=True)
+finally:
+    MediaPool.AppendToTimeline = _orig_append_ref
+
+wide_call = project.media_pool.append_calls[-1]
+check("widening prepend shifts recordFrame earlier by widened head frames",
+      (w_status, wide_call["startFrame"], wide_call.get("recordFrame")),
+      ("widened", 99, 89999))
+
+# -- 3. preserve_track_layout multi-timeline and disjoint ranges ---------------
+res, project, dest, src1 = build_world({}, [])
+Item._seq = 0
+m_x = MPI("shot_x", "mid_x", "/vol/x.mov")
+m_y = MPI("shot_y", "mid_y", "/vol/y.mov")
+m_z = MPI("shot_z", "mid_z", "/vol/z.mov")
+tl1 = Timeline("TL_One", "tl:one", {
+    1: [Item(m_x, 10, 50, 86400), Item(m_x, 200, 240, 86500)],
+    2: [Item(m_y, 30, 70, 86420)],
+}, start_frame=86400, mpi=MPI("TL_One", "mid_tl1", "", clip_type="Timeline"))
+tl1.mpi.timeline = tl1
+tl2 = Timeline("TL_Two", "tl:two", {
+    1: [Item(m_z, 40, 99, 86400)],
+}, start_frame=86400, mpi=MPI("TL_Two", "mid_tl2", "", clip_type="Timeline"))
+tl2.mpi.timeline = tl2
+project.timelines.extend([tl1, tl2])
+project.media_pool.selection = [tl1.mpi, tl2.mpi]
+mod = load(res)
+with contextlib.redirect_stdout(io.StringIO()):
+    mod.run_workflow(
+        dst_timeline_name="MultiLayout", selection_method="Current Selection",
+        sorting_method="None", connection_threshold=25,
+        allow_disabled_clips=False, video_only=True, mark_duplicates=False,
+        mark_retimed_clips=False, use_xml_retime=False,
+        import_clip_names=False, preserve_track_layout=True,
+        merge_by_source_file=True)
+built_layout = project.timelines[-1]
+x_clips = sorted((i.source_start, i.source_end, i.record_start, i.track)
+                 for i in built_layout.all_items() if i.mpi is m_x)
+y_clip = [i for i in built_layout.all_items() if i.mpi is m_y][0]
+z_clip = [i for i in built_layout.all_items() if i.mpi is m_z][0]
+check("preserve_track_layout keeps disjoint ranges separate on V1",
+      x_clips, [(10, 50, 86400, 1), (200, 240, 86500, 1)])
+check("preserve_track_layout keeps V2 overlay track",
+      (y_clip.track, y_clip.record_start), (2, 86420))
+check("second source timeline starts strictly after first block + gap",
+      z_clip.record_start >= 86541 + mod.INTER_TIMELINE_GAP, True)
+check("no overlaps in multi-timeline preserve layout",
+      no_overlaps(built_layout), True)
+
+# -- 4. adjacent lifts allocate V2 then V3 without collisions ------------------
+for _name, _fn in LIFT_API.items():
+    setattr(Item, _name, _fn)
+try:
+    res, project, dest, src = build_world(
+        {"shot_a": [(80, 220)], "shot_b": [(500, 640)], "shot_c": [(700, 800)]},
+        [make_dest("shot_a", (100, 200), 86400),
+         make_dest("shot_b", (500, 600), 86501),
+         make_dest("shot_c", (700, 800), 86602)])
+    Item.timeline = dest
+    a, b, _c = dest.tracks[1]
+    mod = load(res)
+    run_update(mod, make_room="lift")
+    check("adjacent boxed-in clips lift to V2 and V3 without colliding",
+          (a.track, b.track, no_overlaps(dest)), (2, 3, True))
+finally:
+    for _name in LIFT_API:
+        delattr(Item, _name)
+    del Item.timeline
+
+# -- 5. transition items on destination timeline are ignored as unmanaged ------
+res, project, dest, src = build_world(
+    {"shot_a": [(100, 200)]}, [make_dest("shot_a", (100, 200), 86400)])
+dest.tracks[1].append(TransitionItem(86490, 20))
+mod = load(res)
+_placed_map, _unmanaged = mod.scan_timeline_placements(dest, True)
+check("scan_timeline_placements ignores transition items", _unmanaged, [])
+
+# -- 6. disabled track clips skipped unless allow_disabled_clips=True ----------
+res, project, dest, src = build_world(
+    {"shot_a": [(100, 200)]}, [])
+src.tracks[2] = [Item(MPI("shot_b", "mid_b", "/vol/b.mov"), 10, 50, 0, track=2)]
+src.tracks_enabled[("video", 1)] = False
+mod = load(res)
+with contextlib.redirect_stdout(io.StringIO()):
+    mod.run_workflow(
+        dst_timeline_name="EnabledOnly", selection_method="Current Selection",
+        sorting_method="Source Name", connection_threshold=25,
+        allow_disabled_clips=False, video_only=True, mark_duplicates=False,
+        mark_retimed_clips=False, use_xml_retime=False,
+        import_clip_names=False, preserve_track_layout=False,
+        merge_by_source_file=True)
+check("disabled track skipped when allow_disabled_clips=False",
+      [i.mpi.GetName() for i in project.timelines[-1].all_items()], ["shot_b"])
+with contextlib.redirect_stdout(io.StringIO()):
+    mod.run_workflow(
+        dst_timeline_name="WithDisabled", selection_method="Current Selection",
+        sorting_method="Source Name", connection_threshold=25,
+        allow_disabled_clips=True, video_only=True, mark_duplicates=False,
+        mark_retimed_clips=False, use_xml_retime=False,
+        import_clip_names=False, preserve_track_layout=False,
+        merge_by_source_file=True)
+check("disabled track included when allow_disabled_clips=True",
+      sorted(i.mpi.GetName() for i in project.timelines[-1].all_items()),
+      ["shot_a", "shot_b"])
+
+# -- 7. pull_handles extends merged ranges and clamps to media bounds ----------
+res, project, dest, src = build_world({"shot_h": [(5, 99)]}, [])
+src.tracks[1][0].mpi._end = 105
+mod = load(res)
+with contextlib.redirect_stdout(io.StringIO()):
+    mod.run_workflow(
+        dst_timeline_name="Handles_Test", selection_method="Current Selection",
+        sorting_method="Source Name", connection_threshold=25,
+        allow_disabled_clips=False, video_only=True, mark_duplicates=False,
+        mark_retimed_clips=False, use_xml_retime=False,
+        import_clip_names=False, preserve_track_layout=False,
+        merge_by_source_file=True, pull_handles=10)
+h_item = project.timelines[-1].all_items()[0]
+check("pull_handles expands source range and clamps to media bounds",
+      (h_item.source_start, h_item.source_end), (0, 105))
+
+# -- 8. grade detection protects graded clips & copies grades on superseded ----
+class _LutGraph:
+    def GetNumNodes(self):
+        return 1
+
+    def GetLUT(self, idx):
+        return "show_lut.cube"
+
+    def GetToolsInNode(self, idx):
+        return []
+
+
+res, project, dest, src = build_world(
+    {"shot_lut": [(80, 240)], "shot_cdl": [(80, 240)]},
+    [make_dest("shot_lut", (100, 200), 86500),
+     make_dest("shot_cdl", (100, 200), 87000)])
+lut_item = dest.tracks[1][0]
+cdl_item = dest.tracks[1][1]
+lut_item._node_graph = _LutGraph()
+cdl_item._cdl = {"NodeIndex": 1, "Slope": "1.250000 1.000000 1.000000",
+                 "Offset": "0.0 0.0 0.0", "Power": "1.0 1.0 1.0",
+                 "Saturation": "1.0"}
+mod = load(res)
+log_prot = run_update(mod, protect_graded_clips=True)
+check("LUT and CDL graded clips are both protected on destructive rebuild",
+      (lut_item.source_start, cdl_item.source_start,
+       update_markers(lut_item)[0]["color"],
+       update_markers(cdl_item)[0]["color"]),
+      (100, 100, "Fuchsia", "Fuchsia"))
+log_unprot = run_update(mod, protect_graded_clips=False)
+check("unprotecting rebuilds graded clips with warning",
+      "cannot survive" in log_unprot and
+      len([i for i in dest.all_items() if i.source_start == 80]) == 2,
+      True)
+
+# Boxed-in graded clip (no Fusion comp) supersedes cleanly & calls CopyGrades
+res, project, dest, src = build_world(
+    {"shot_a": [(80, 240)]},
+    [make_dest("shot_a", (100, 200), 86400)])
+graded_orig = dest.tracks[1][0]
+graded_orig._node_graph = _LutGraph()
+mod = load(res)
+log_sup = run_update(mod, protect_graded_clips=True)
+upd_track_items = dest.tracks.get(2, [])
+check("boxed-in graded clip supersedes to update track and copies its grade",
+      (len(upd_track_items), len(graded_orig.copied_to),
+       upd_track_items[0] is graded_orig.copied_to[0],
+       update_markers(graded_orig)[0]["color"]),
+      (1, 1, True, "Purple"))
+
+# -- 9. skip_managed skips existing managed timelines in Current Bin Create ----
+res, project, dest, src = build_world(
+    {"shot_a": [(100, 200)]},
+    [make_dest("shot_a", (100, 200), 86400)])
+mod_tmp = load(res)
+mod_tmp.write_manifest(dest, mod_tmp.build_manifest(
+    dest.uid, dest.name, [{"uid": src.uid, "name": src.name}],
+    mod_tmp.build_settings_record(
+        connection_threshold=25, merge_by_source_file=True, video_only=True,
+        allow_disabled_clips=False, use_xml_retime=False,
+        import_clip_names=False, mark_duplicates=False,
+        mark_retimed_clips=False, preserve_track_layout=False),
+    "2026-08-06T10:00:00Z", "3.4"))
+dest.tracks[1][0].mpi = MPI("other_shot", "mid_other", "/vol/other.mov")
+
+
+class _BinFolder:
+    def __init__(self, clips):
+        self._clips = clips
+
+    def GetClipList(self):
+        return list(self._clips)
+
+    def GetSubFolderList(self):
+        return []
+
+
+src_mpi = project.media_pool.selection[0]
+project.media_pool.GetCurrentFolder = lambda: _BinFolder([src_mpi, dest.mpi])
+mod = load(res)
+with contextlib.redirect_stdout(io.StringIO()):
+    mod.run_workflow(
+        dst_timeline_name="BinNoLoop", selection_method="Current Bin",
+        sorting_method="Source Name", connection_threshold=25,
+        allow_disabled_clips=False, video_only=True, mark_duplicates=False,
+        mark_retimed_clips=False, use_xml_retime=False,
+        import_clip_names=False, preserve_track_layout=False,
+        merge_by_source_file=True)
+check("Current Bin Create skips timelines carrying an All Clips manifest",
+      (project.timelines[-1].GetName(),
+       [i.mpi.GetName() for i in project.timelines[-1].all_items()]),
+      ("BinNoLoop", ["shot_a"]))
+
+# -- 10. 0-arg GetCurrentVersion + LoadVersionByName -------------------------
+res, project, dest, src = build_world({"shot_v": [(100, 200)]}, [])
+src_item = src.tracks[1][0]
+src_item.versions = ["Version 1", "HeroGrade"]
+src_item.current_version = "HeroGrade"
+# Verify 0-arg enforcement (real Resolve raises if passed an arg):
+src_item.GetCurrentVersion = lambda: {"versionName": "HeroGrade", "versionType": 0}
+mod = load(res)
+with contextlib.redirect_stdout(io.StringIO()):
+    mod.run_workflow(
+        dst_timeline_name="Versions_Test", selection_method="Current Selection",
+        sorting_method="Source Name", connection_threshold=25,
+        allow_disabled_clips=False, video_only=True, mark_duplicates=False,
+        mark_retimed_clips=False, use_xml_retime=False,
+        import_clip_names=True, preserve_track_layout=False,
+        merge_by_source_file=True)
+v_placed = project.timelines[-1].all_items()[0]
+check("colour versions imported and activated via 0-arg GetCurrentVersion + LoadVersionByName",
+      (v_placed.versions, v_placed.current_version),
+      (["Version 1", "HeroGrade"], "HeroGrade"))
+
+# -- 11. non-current GetIsTrackEnabled returns False (Resolve 21.2.0.6 bug) ----
+res, project, dest, src = build_world(
+    {"shot_a": [(80, 220)]},
+    [make_dest("shot_a", (100, 200), 86500)])
+src.tracks[2] = [Item(MPI("shot_dis", "mid_dis", "/vol/dis.mov"), 10, 50, 0, track=2)]
+src.tracks_enabled[("video", 1)] = True
+src.tracks_enabled[("video", 2)] = False
+
+
+def _resolve212_track_enabled(track_type, index):
+    # Mimics Resolve 21.2.0.6: False whenever `src` is not active in `project`.
+    if project.GetCurrentTimeline() is not src:
+        return False
+    return src.tracks_enabled.get((track_type, index), True)
+
+
+src.GetIsTrackEnabled = _resolve212_track_enabled
+mod = load(res)
+run_update(mod)
+check("non-current source timeline enabled tracks read & disabled skipped",
+      ([(i.mpi.GetName(), i.source_start, i.source_end) for i in dest.all_items()],
+       project.GetCurrentTimeline() is dest),
+      ([("shot_a", 80, 220)], True))
+
+# If SetCurrentTimeline refuses, fallback assumes tracks enabled instead of dropping all.
+project.current = dest
+project.SetCurrentTimeline = lambda _tl: False
+with contextlib.redirect_stdout(io.StringIO()):
+    fallback_cis, _bm, _dc = mod.collect_desired_clips(
+        [("SRC_01", src)],
+        connection_threshold=25, allow_disabled_clips=False,
+        mark_duplicates=False, mark_retimed_clips=False,
+        use_xml_retime=False, import_clip_names=False,
+        preserve_track_layout=False, merge_by_source_file=True,
+        sorting_method="Source Name", project=project)
+check("SetCurrentTimeline failure does not drop clips via false-disabled check",
+      sorted(ci.media_pool_item.GetName() for ci in fallback_cis),
+      ["shot_a", "shot_dis"])
 
 
 # ---------------------------------------------------------------------------

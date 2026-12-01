@@ -20,8 +20,16 @@
 --[[
     Script to remove all audio tracks from the active timeline in DaVinci Resolve.
     Requires DaVinci Resolve Studio.
-    Version: 1.0
+    Version: 1.1
 --]]
+
+local function isTrackLocked(timeline, trackIndex)
+    local locked = false
+    pcall(function()
+        locked = timeline:GetIsTrackLocked("audio", trackIndex) == true
+    end)
+    return locked
+end
 
 function main()
     -- Get resolve object
@@ -52,33 +60,82 @@ function main()
         return
     end
 
-    -- Use pcall to handle potential errors
+    local trackCount = timeline:GetTrackCount("audio") or 0
+    print("Found " .. trackCount .. " audio track(s)")
+    if trackCount == 0 then
+        print("No audio tracks to clear.")
+        return
+    end
+
+    local clipsDeleted = 0
+    local tracksCleared = 0
+    local tracksDeleted = 0
+    local lockedTracks = {}
+    local failedClips = {}
+    local failedDeletes = {}
+
     local status, err = pcall(function()
-        -- Get current track count
-        local trackCount = timeline:GetTrackCount("audio")
-        print("Found " .. trackCount .. " audio tracks")
-        
-        -- Delete all clips from each track
+        local lockedMap = {}
+        -- Delete all clips from each unlocked track (non-ripple)
         for i = 1, trackCount do
-            local items = timeline:GetItemListInTrack("audio", i)
-            if items then
-                print("Deleting items from track " .. i)
-                timeline:DeleteClips(items)
+            if isTrackLocked(timeline, i) then
+                lockedMap[i] = true
+                table.insert(lockedTracks, i)
+                print("WARNING: Audio track " .. i .. " is locked; skipping.")
+            else
+                local items = timeline:GetItemListInTrack("audio", i)
+                if items and #items > 0 then
+                    print("Deleting " .. #items .. " item(s) from audio track " .. i)
+                    local ok = timeline:DeleteClips(items, false)
+                    if ok then
+                        clipsDeleted = clipsDeleted + #items
+                        tracksCleared = tracksCleared + 1
+                    else
+                        table.insert(failedClips, i)
+                        print("WARNING: Failed to delete clips on audio track " .. i)
+                    end
+                else
+                    tracksCleared = tracksCleared + 1
+                end
             end
         end
-        
-        -- Delete all tracks except track 1
+
+        -- Delete all unlocked tracks except track 1
         for i = trackCount, 2, -1 do
-            timeline:DeleteTrack("audio", i)
-            print("Deleted track " .. i)
+            if lockedMap[i] then
+                print("Skipping deletion of locked audio track " .. i)
+            else
+                local ok = timeline:DeleteTrack("audio", i)
+                if ok then
+                    tracksDeleted = tracksDeleted + 1
+                    print("Deleted audio track " .. i)
+                else
+                    table.insert(failedDeletes, i)
+                    print("WARNING: Failed to delete audio track " .. i)
+                end
+            end
         end
     end)
 
-    -- Print result
-    if status then
-        print("Successfully cleared all audio tracks.")
-    else
+    if not status then
         print("Error: An unexpected error occurred: " .. tostring(err))
+        return
+    end
+
+    print(string.format(
+        "Summary: %d clip(s) deleted across %d track(s); %d extra track(s) deleted.",
+        clipsDeleted, tracksCleared, tracksDeleted))
+    if #lockedTracks > 0 then
+        print("WARNING: Locked audio track(s) skipped: " .. table.concat(lockedTracks, ", "))
+    end
+    if #failedClips > 0 then
+        print("WARNING: Failed to clear clips on audio track(s): " .. table.concat(failedClips, ", "))
+    end
+    if #failedDeletes > 0 then
+        print("WARNING: Failed to delete audio track(s): " .. table.concat(failedDeletes, ", "))
+    end
+    if #lockedTracks == 0 and #failedClips == 0 and #failedDeletes == 0 then
+        print("Successfully cleared all audio tracks.")
     end
 end
 
