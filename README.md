@@ -187,17 +187,21 @@ exists. Combined with dry run, a source you forgot to select is obvious before
 anything is written.
 
 ## Shot Naming
-- **Shot Numbering (`v1.6`)**: Inserts custom numbering into the global `"Shot"` Metadata field. When a source clip is used multiple times, duplicates skip a count and receive a marker containing the skipped shot number. Options include prefix, padding, increment, custom start / **Next free**, **Overwrite existing Shot metadata**, and **Skip disabled clips / tracks** (saved across runs). Once numbered, batch rename events via Clip Attributes using `%Shot`.
-- **Shot Numbering — Clip Name (`v1.3`, Resolve 20.2+)**: Uses `TimelineItem:SetName()` to apply sequential shot numbers directly to timeline clip names — each timeline instance is renamed independently without modifying source Media Pool items.
-  - Configurable prefix (default `SH_`), padding, and increment; option to append original clip name; option to strip known media extensions while preserving version suffixes like `.v002`
-  - **Start at a custom number** with cached **Next free** auto-detection (`SH_0120` → `130`), **Skip disabled clips / tracks**, and **Restore** back to Media Pool clip names
+- **Shot Numbering (`v2.0`)**: Unified timeline and Media Pool shot numbering tool supporting three target modes:
+  - **Timeline Clip Name** *(Resolve 20.2+)*: Uses `TimelineItem:SetName()` to apply sequential shot numbers directly to timeline clip names — each timeline instance is renamed independently without modifying source Media Pool items.
+  - **Media Pool `'Shot'` Metadata**: Writes sequential shot numbers into the global `"Shot"` metadata field (`MediaPoolItem:SetMetadata`). First instances receive the number (with **Overwrite existing 'Shot' metadata** or Green/Red preserved-status markers).
+  - **Media Pool Clip Name**: Renames source clips via `MediaPoolItem:SetName()` (note: timeline items that already have an instance-level name override keep their timeline override).
+  - **Duplicate handling & Media Pool duplication**: By default, repeated uses of the same source clip consume a sequential number and receive a Cyan marker (`Shotnumber Status - Duplicate`). In both Media Pool modes, ticking **Duplicate Media Pool entries for repeated clips** imports a separate Media Pool entry (placed in the source clip's bin, or a `Shot Duplicates` subfolder fallback), clones metadata/properties/color/flags/proxies/audio mapping, and swaps the timeline clip onto it in place via Resolve's Take Selector API (preserving grades, color versions, Fusion comps, transforms, markers, and linked audio). Non-file-backed clips, retimed clips, existing Take Selectors, and clips touching transitions fall back safely to Cyan markers.
+  - **Formatting, presets & helpers**: Configurable per-mode prefix (default `SH_` for clip names, blank for `'Shot'` metadata), padding, increment, separator, option to append original clip name (stripping known media extensions and `[start-end]` sequence ranges while preserving version tags like `.v002`), **Start at a custom number** with cached **Next free** auto-detection, **Skip disabled tracks and clips**, **Clear 'Shotnumber Status' Markers**, and **Restore Original Clip Names** / **Restore Media Pool File Names**.
+
+*(The legacy `Shot Numbering (Clip Name).lua` script has been merged into `Shot Numbering.lua`.)*
 
 ![grafik](https://github.com/user-attachments/assets/46afb03e-5933-418f-8643-7c8608643081)
 
 ### Numbering only part of a timeline (Resolve 21.0.4+)
-Both Shot Numbering scripts can limit their scope to clips selected on the timeline via **Apply To > Selected clips only** (`Timeline:GetSelectedClips()` on Resolve 21.0.4+; disabled on older builds).
+**Shot Numbering** can limit its scope to clips selected on the timeline via **Apply To > Selected clips only** (`Timeline:GetSelectedClips()` on Resolve 21.0.4+; disabled on older builds).
 
-When **Selected clips only** is active and nothing (or no video clip) is selected, the script aborts safely with a warning instead of touching the whole timeline. **Clear Markers** and **Restore Names** follow the same selected scope.
+When **Selected clips only** is active and nothing (or no video clip) is selected, the script aborts safely with a warning instead of touching the whole timeline. **Clear Markers** and **Restore** follow the same selected scope.
 
 - **Keep full-timeline numbers** (default) — assigns each selected clip the same number a full-timeline pass would produce so partial runs stay aligned.
 - **Renumber selection from the first number** — numbers only the selected range sequentially from the start number.
@@ -229,12 +233,12 @@ Scans the currently open project — or standalone `.drp` / `.drt` files via **S
 - **Refresh LUT List & Re-scan**: Calls `resolve.RefreshLUTList()` cleanly before re-scanning
 - **Show Missing List / Show Complete List / Copy Existing Files / Export Report**
 
-## Batch Rename (`v2.1`, Python, PySide6)
+## Batch Rename (`v2.2`, Python, PySide6)
 Advanced Renamer-style batch renamer with composable operations, filters, presets, live collision preview, and multi-level undo across two tabs:
 
 - **Media Pool Clips** (blue) renames source clips (`MediaPoolItem.SetName`).
 - **Timeline Clips** (orange) renames timeline instances (`TimelineItem.SetName`, Resolve 20.2+), with optional **Include audio tracks**, **Skip titles/generators**, **Skip disabled clips**, and **Skip locked tracks** toggles and per-track filter checkboxes.
-- **Operations**: Search & Replace (plain text or regex), Add Prefix / Suffix (with **Before ext**), **Numbering** (templates like `SH_{n}`, **Before extension**, **Continue after highest existing**, **Next free**, **Count over: every clip on the timeline**), **Change Case** (keep extension option), **Clean Name** (strip extensions / Resolve `[start-end]` sequence ranges + **Trim whitespace & sanitize illegal filename chars**), and Remove N characters.
+- **Operations**: Search & Replace (plain text or regex), Add Prefix / Suffix (with **Before ext**), **Numbering** (templates like `SH_{n}`, **Before extension**, **Continue after highest existing**, **Next free**, **Count over: every clip on the timeline**), **Change Case** (keep extension option), **Clean Name** (strip extensions / Resolve `[start-end]` sequence ranges + **Trim whitespace & sanitize illegal filename chars**), Remove N characters, and **Trim to Length** (keep first or last X characters, with optional keep extension).
 - **Tokens**: `{date}`, `{time}`, `{year}`, `{month}`, `{day}`, `{hour}`, `{minute}`, `{second}`, `{bin}`, `{reel}`, `{scene}`, `{shot}`, `{take}`, `{tc}`, plus Timeline tab `{source}`, `{track}`, `{timeline}`.
 - **Filters & Preview**: Filter by clip colour, flag, marker presence/colour, clip type, subfolders, and **Show changed only**; export/import presets as JSON; 20-level undo and **Restore Media Pool Names**; active-project verification guard before writing.
 
