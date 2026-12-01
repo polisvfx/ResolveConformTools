@@ -50,11 +50,13 @@ local function NewMediaPoolItem(name)
     return self
 end
 
-local function NewTimelineItem(mpi, trackIndex, startFrame, trackType)
+local function NewTimelineItem(mpi, trackIndex, startFrame, trackType, opts)
+    opts = opts or {}
     local self = {
         _mpi = mpi, _track = trackIndex, _start = startFrame,
         _uid = nextUid(), _trackType = trackType or "video",
-        _name = (mpi and mpi:GetName()) or "generator",
+        _enabled = (opts.enabled == nil) and true or opts.enabled,
+        _name = opts.name or (mpi and mpi:GetName()) or "generator",
         setNames = {},
     }
     function self:GetMediaPoolItem() return self._mpi end
@@ -63,6 +65,7 @@ local function NewTimelineItem(mpi, trackIndex, startFrame, trackType)
     function self:GetEnd() return self._start + 10 end
     function self:GetDuration() return 10 end
     function self:GetLeftOffset() return 0 end
+    function self:GetClipEnabled() return self._enabled end
     function self:GetName() return self._name end
     function self:SetName(n)
         self._name = n
@@ -74,8 +77,15 @@ end
 
 local function NewTimeline(name, items, opts)
     opts = opts or {}
-    local self = { _name = name, _items = items, _sel = opts.selection }
+    local self = {
+        _name = name, _items = items, _sel = opts.selection,
+        _disabledTracks = opts.disabledTracks or {},
+    }
     function self:GetName() return self._name end
+    function self:GetIsTrackEnabled(tt, idx)
+        if tt ~= "video" then return true end
+        return not self._disabledTracks[idx]
+    end
     function self:GetTrackCount(tt)
         if tt ~= "video" then return 0 end
         local maxTrack = 0
@@ -218,16 +228,16 @@ check("a -> SH_0010", lastName(s.a), "SH_0010")
 check("c -> SH_0020 (renumbered)", lastName(s.c), "SH_0020")
 check("b untouched", lastName(s.b), nil)
 
-print("\n=== 5. API absent / nothing selected -> whole timeline ===")
+print("\n=== 5. API absent -> whole timeline; nothing selected -> safe no-op ===")
 s = build{ noAPI = true }
 run("no API", s.tl, cfg{ selectedOnly = true })
-check("a -> SH_0010", lastName(s.a), "SH_0010")
-check("c -> SH_0030", lastName(s.c), "SH_0030")
+check("no API: a -> SH_0010", lastName(s.a), "SH_0010")
+check("no API: c -> SH_0030", lastName(s.c), "SH_0030")
 
 s = build{ select = {} }
 run("empty selection", s.tl, cfg{ selectedOnly = true })
-check("a -> SH_0010", lastName(s.a), "SH_0010")
-check("c -> SH_0030", lastName(s.c), "SH_0030")
+check("empty selection no-op: a untouched", lastName(s.a), nil)
+check("empty selection no-op: c untouched", lastName(s.c), nil)
 
 print("\n=== 6. suffix mode still strips the extension ===")
 s = build{ select = { "b" } }
@@ -284,6 +294,42 @@ s.a._name = "SH_0050"
 run("custom start nil, selected={c}", s.tl,
     cfg{ selectedOnly = true, numbering = "custom" })
 check("c -> SH_0060", lastName(s.c), "SH_0060")
+
+print("\n=== 12. suffix mode keeps .v002 version tags and strips known extensions ===")
+local mv = NewMediaPoolItem("clipB.v002.mov")
+local nv = NewMediaPoolItem("clipC.v002")
+local iv1 = NewTimelineItem(mv, 1, 0)
+local iv2 = NewTimelineItem(nv, 1, 10)
+local vtl = NewTimeline("VerTL", { iv1, iv2 })
+run("includeOriginalName preserves .v002", vtl, cfg{ includeOriginalName = true })
+check("clipB.v002.mov -> SH_0010_clipB.v002", lastName(iv1), "SH_0010_clipB.v002")
+check("clipC.v002 -> SH_0020_clipC.v002", lastName(iv2), "SH_0020_clipC.v002")
+
+print("\n=== 13. skipDisabled skips disabled tracks and clips ===")
+local A3 = NewMediaPoolItem("A.mov")
+local B3 = NewMediaPoolItem("B.mov")
+local C3 = NewMediaPoolItem("C.mov")
+local D3 = NewMediaPoolItem("D.mov")
+local d1 = NewTimelineItem(A3, 1, 0)
+local d2 = NewTimelineItem(B3, 1, 10, "video", { enabled = false })
+local d3 = NewTimelineItem(C3, 2, 20)
+local d4 = NewTimelineItem(D3, 1, 30)
+local dtl = NewTimeline("DisabledTL", { d1, d2, d3, d4 }, { disabledTracks = { [2] = true } })
+run("skipDisabled=true", dtl, cfg{ skipDisabled = true })
+check("d1 -> SH_0010", lastName(d1), "SH_0010")
+check("disabled d2 untouched", lastName(d2), nil)
+check("track-disabled d3 untouched", lastName(d3), nil)
+check("d4 -> SH_0020", lastName(d4), "SH_0020")
+
+print("\n=== 14. RestoreOriginalClipNames skips generators cleanly ===")
+local gen = NewTimelineItem(nil, 1, 20, "video", { name = "SH_0020" })
+local real = NewTimelineItem(NewMediaPoolItem("orig.mov"), 1, 0, "video", { name = "SH_0010" })
+local rtl = NewTimeline("RestoreTL", { real, gen })
+local renv = loadWith(rtl)
+local rCount = renv.RestoreOriginalClipNames(renv.GetOrderedTimelineItems(rtl))
+check("restored 1 real clip", rCount, 1)
+check("real clip back to orig.mov", real:GetName(), "orig.mov")
+check("generator unchanged", gen:GetName(), "SH_0020")
 
 print("\n" .. string.rep("=", 66))
 if failures == 0 then

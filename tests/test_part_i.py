@@ -21,7 +21,13 @@ import ast
 import html
 import os
 import re
+import shutil
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+from dataclasses import dataclass, field
+from typing import Optional
 
 
 def _repo_root():
@@ -39,7 +45,18 @@ def _repo_root():
 
 REPO = _repo_root()
 SCRIPT = os.path.join(REPO, "DCTL Report.py")
-WANTED = ["scan_plugin_ids", "parse_ofx_plugin_cache", "classify_plugin"]
+WANTED_CLASSES = ["Reference", "ScanResult"]
+WANTED_CONST_CALLS = {"DCTL_RE", "LUT_RE", "DCTL_INCLUDE_RE"}
+WANTED = [
+    "_is_abs_any", "_has_filename_stem", "_strip_protobuf_prefix",
+    "_scan_decompressed", "scan_plugin_ids", "_cache_version_key",
+    "_parse_bundle_et", "parse_ofx_plugin_cache", "parse_ofx_binary_paths",
+    "classify_plugin", "build_lut_index", "resolve_reference",
+    "find_dctl_includes", "sanitize_copy_relpath", "_make_decompressor",
+    "_decompress_zstd", "_decompress_body", "_extract_bodies_from_text",
+    "_casefolded_haystacks", "build_drp_uuid_map", "scan_drp", "scan_drt",
+    "format_full_report",
+]
 
 _SELF_CONTAINED_NODES = (
     ast.Constant, ast.BinOp, ast.UnaryOp, ast.Tuple, ast.List, ast.Set, ast.Dict,
@@ -52,22 +69,28 @@ def _is_self_contained(node):
 
 
 def extract(path, names):
-    """Pull the named top-level functions plus every self-contained constant."""
+    """Pull named top-level classes, functions, self-contained constants & regexes."""
     with open(path, "r", encoding="utf-8") as fh:
         src = fh.read()
     tree = ast.parse(src)
     consts = [n for n in tree.body
               if isinstance(n, ast.Assign) and len(n.targets) == 1
               and isinstance(n.targets[0], ast.Name)
-              and n.targets[0].id.isupper()
-              and _is_self_contained(n.value)]
+              and (n.targets[0].id in WANTED_CONST_CALLS
+                   or (n.targets[0].id.isupper() and _is_self_contained(n.value)))]
+    classes = [n for n in tree.body
+               if isinstance(n, ast.ClassDef) and n.name in WANTED_CLASSES]
     nodes = [n for n in tree.body
              if isinstance(n, ast.FunctionDef) and n.name in names]
     missing = set(names) - {n.name for n in nodes}
     if missing:
         raise SystemExit(f"not found in source: {sorted(missing)}")
-    ns = {"print": print, "os": os, "re": re, "html": html}
-    module = ast.Module(body=consts + nodes, type_ignores=[])
+    ns = {
+        "print": print, "os": os, "re": re, "html": html, "ET": ET,
+        "zipfile": zipfile, "dataclass": dataclass, "field": field,
+        "Optional": Optional, "shutil": shutil, "tempfile": tempfile,
+    }
+    module = ast.Module(body=consts + classes + nodes, type_ignores=[])
     exec(compile(module, path, "exec",
                  flags=__future__.annotations.compiler_flag), ns)
     for n in nodes:
@@ -287,6 +310,174 @@ check("with both on disk the newer version wins (5.10 over 5.2)",
 check("an empty cache makes everything third-party missing",
       classify_plugin("com.absoft.neatvideo5", {}, everything)["status"],
       "missing")
+
+
+# ---------------------------------------------------------------------------
+# v1.3 additions: extraction, binary check, LUT index, copy safety, includes
+# ---------------------------------------------------------------------------
+
+print("\nv1.3 scan_plugin_ids + binary check + cache sort")
+
+# 1. Colon-delimited OpenFX plugin IDs
+check("colon-delimited OpenFX id is preserved",
+      scan_plugin_ids(effect("org.openeffects:BasicsExamplePlugin")),
+      ["org.openeffects:BasicsExamplePlugin"])
+
+# 2. 128-char ID with 2-byte varint length (0x80 0x01)
+id128 = "com.vendor." + "a" * (128 - 11)
+check("128-char id with 2-byte varint not truncated",
+      scan_plugin_ids(b"*\x80\x01" + id128.encode("ascii") + b"\n\x08OfxImageEffectContextFilter"),
+      [id128])
+
+# 3. Unframed 60-char ID (not falsely sliced at internal 'a')
+id60 = "com.vendor." + "a" * (60 - 11)
+check("unframed 60-char id not truncated",
+      scan_plugin_ids(b"\x00\x00" + id60.encode("ascii") + b"\n\x08OfxImageEffectContextFilter"),
+      [id60])
+
+# 4. Binary path check catches leftover empty .ofx.bundle dirs
+bin_paths = ns["parse_ofx_binary_paths"](CACHE)
+check("binary_paths captures Sapphire win64 .ofx",
+      bin_paths.get("C:\\OFX\\Sapphire.ofx.bundle"),
+      "C:\\OFX\\Sapphire.ofx.bundle\\Contents\\win64\\Sapphire.ofx")
+only_bundle_dir = lambda p: p == "C:\\OFX\\Sapphire.ofx.bundle"
+got_missing_bin = classify_plugin(
+    "com.genarts.sapphire.adjust.s_gamma", cache, only_bundle_dir, binary_paths=bin_paths)
+check("missing .ofx binary inside existing .ofx.bundle reports missing",
+      got_missing_bin["status"], "missing")
+
+# 5. Cache version sort prefers V10 > V2 > backup
+sorted_caches = sorted([
+    "OFXPluginCacheV2_backup.xml",
+    "OFXPluginCacheV2.xml",
+    "OFXPluginCacheV10.xml",
+], key=ns["_cache_version_key"], reverse=True)
+check("numeric cache sort prefers V10 > V2 > backup",
+      sorted_caches,
+      ["OFXPluginCacheV10.xml", "OFXPluginCacheV2.xml", "OFXPluginCacheV2_backup.xml"])
+
+print("\nv1.3 _scan_decompressed (.dctle, Sony +, UTF-8, protobuf prefix, XML)")
+
+_scan_decompressed = ns["_scan_decompressed"]
+# .dctle is NOT truncated to .dctl
+dctle_refs = _scan_decompressed(b"\x00Studio/Look.dctle\x00", "DRP/test")
+check(".dctle extracted intact (not .dctl)",
+      [(r.kind, r.path) for r in dctle_refs],
+      [("DCTL", "Studio/Look.dctle")])
+
+# Stock Sony LUT with '+'
+sony_refs = _scan_decompressed(b"\x00Sony/SLog3SGamut3.CineToCine+709.cube\x00", "DRP/test")
+check("Sony +709 LUT extracted intact",
+      [(r.kind, r.path) for r in sony_refs],
+      [("LUT", "Sony/SLog3SGamut3.CineToCine+709.cube")])
+
+# Extended LUT formats + boundary rejection
+ext_refs = _scan_decompressed(
+    b"\x00A.vlt\x00B.clf\x00C.ctf\x00D.csp\x00E.3dlut\x00F.cube.bak\x00a.3dl\x00", "DRP/test")
+check("extended LUT formats + 5-char a.3dl kept; .3dlut / .cube.bak ignored",
+      [r.path for r in ext_refs],
+      ["A.vlt", "B.clf", "C.ctf", "D.csp", "a.3dl"])
+
+# UTF-8 path preserved
+utf8_bytes = "Über_Look/Äöüß_Look.dctl".encode("utf-8")
+utf8_refs = _scan_decompressed(b"\x00" + utf8_bytes + b"\x00", "DRP/test")
+check("UTF-8 DCTL path preserved", [r.path for r in utf8_refs], ["Über_Look/Äöüß_Look.dctl"])
+
+# Protobuf length byte 0x2f ('/') of a 47-byte path is stripped (does not turn relative into /Folder)
+pb_path = b"Folder/My_47_Char_Path_With_Padding_123456.cube"
+check("fixture path length is 47 (0x2f '/')", len(pb_path), 47)
+pb_refs = _scan_decompressed(b"\x12" + bytes([len(pb_path)]) + pb_path + b"\x00", "DRP/test", is_protobuf=True)
+check("protobuf length byte 0x2f stripped from relative path",
+      [r.path for r in pb_refs], [pb_path.decode("ascii")])
+
+# Plain XML entity unescaping
+xml_refs = _scan_decompressed(b"<LUT>B&amp;W Look.cube</LUT>", "DRP/project.xml", is_protobuf=False)
+check("plain XML unescapes &amp;", [r.path for r in xml_refs], ["B&W Look.cube"])
+
+print("\nv1.3 resolve_reference, find_dctl_includes, sanitize_copy_relpath, report & DRP")
+
+tmp = tempfile.mkdtemp(prefix="rct_part_i_")
+try:
+    r1 = os.path.join(tmp, "root1")
+    r2 = os.path.join(tmp, "root2")
+    os.makedirs(os.path.join(r1, "OldClient"))
+    os.makedirs(os.path.join(r2, "NewShow", "sub"))
+    old_lut = os.path.join(r1, "OldClient", "ShowLUT.cube")
+    new_lut = os.path.join(r2, "NewShow", "ShowLUT.cube")
+    with open(old_lut, "w", encoding="utf-8") as f:
+        f.write("# old")
+    with open(new_lut, "w", encoding="utf-8") as f:
+        f.write("# new")
+
+    # Exact relative path in roots[1] must beat basename match in roots[0]
+    idx = ns["build_lut_index"]([r1, r2])
+    resolved_new = ns["resolve_reference"]("NewShow/ShowLUT.cube", [r1, r2], index=idx)
+    check("exact relative path in roots[1] beats basename in roots[0]",
+          os.path.normcase(resolved_new), os.path.normcase(new_lut))
+
+    # Case-insensitive lookup + subfolder mismatch note
+    note_list = []
+    resolved_sub = ns["resolve_reference"]("MissingDir/showlut.CUBE", [r1, r2], index=idx, note_out=note_list)
+    check("case-insensitive basename fallback resolves",
+          os.path.normcase(resolved_sub), os.path.normcase(old_lut))
+    check("subfolder mismatch recorded in note", len(note_list) == 1, True)
+
+    # DCTL #include discovery
+    main_dctl = os.path.join(r2, "NewShow", "Look.dctl")
+    inc_hdr = os.path.join(r2, "NewShow", "sub", "helper.h")
+    with open(main_dctl, "w", encoding="utf-8") as f:
+        f.write('#include "sub/helper.h"\n#include "missing_header.h"\n')
+    with open(inc_hdr, "w", encoding="utf-8") as f:
+        f.write("// header\n")
+    idx2 = ns["build_lut_index"]([r1, r2])
+    incs = ns["find_dctl_includes"](main_dctl, [r1, r2], index=idx2)
+    check("find_dctl_includes finds 2 includes (1 found, 1 missing)",
+          [(p, res is not None) for p, res, _ in incs],
+          [("sub/helper.h", True), ("missing_header.h", False)])
+
+    # Path traversal safety
+    san = ns["sanitize_copy_relpath"]
+    check("sanitize blocks .. traversal", san("../../evil.cube"), "evil.cube")
+    check("sanitize blocks drive-relative C:foo/bar.cube", san("C:foo/bar.cube"), "bar.cube")
+    check("sanitize keeps safe relative path",
+          san("Sony/Look.cube").replace("\\", "/"), "Sony/Look.cube")
+
+    # DRP outer XML scan + UTF-16LE timeline matching (incl. CJK) + error capture
+    drp_path = os.path.join(tmp, "proj.drp")
+    with zipfile.ZipFile(drp_path, "w") as zf:
+        xml_body = (
+            b'<?xml version="1.0" encoding="utf-8"?><Project>'
+            b'<Name>Main \xc3\x9cbersicht</Name>'
+            b'<MonitorLUT>Outer/Monitor_Look.cube</MonitorLUT>'
+            b'<UTF16>' + "中Timeline".encode("utf-16-le") + b'</UTF16>'
+            b'</Project>'
+        )
+        zf.writestr("project.xml", xml_body)
+    errs = []
+    drp_refs = ns["scan_drp"](drp_path, ["Main Übersicht", "中Timeline"], {}, None, errors_out=errs)
+    check("scan_drp extracts LUT from outer plain XML",
+          [(r.kind, r.path) for r in drp_refs],
+          [("LUT", "Outer/Monitor_Look.cube")])
+    check("scan_drp matches non-ASCII UTF-8 and CJK UTF-16LE timelines",
+          sorted(drp_refs[0].timelines),
+          ["Main Übersicht", "中Timeline"])
+
+    # Report does NOT say (installed) for missing cached plugin
+    sr = ns["ScanResult"](
+        refs=[ns["Reference"](
+            "Plugin", "com.absoft.neatvideo5", "DRP/x", ["TL1"],
+            resolved=None, label="com.absoft.NeatVideo5", version="5.10",
+            note="registered with Resolve, but its bundle is no longer at ...",
+        )],
+        timelines_scanned=["TL1"],
+        scan_mode="DRP",
+        roots=[r1],
+    )
+    rep_txt = ns["format_full_report"](sr)
+    check("missing cached plugin does not say (installed)",
+          "(installed)" not in rep_txt and "(cached)" in rep_txt, True)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

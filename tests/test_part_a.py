@@ -34,7 +34,7 @@ def _repo_root():
 REPO = _repo_root()
 SCRIPT = os.path.join(REPO, "Copy Clip to Nuke.py")
 WANTED = ["ItemPick", "_as_list", "get_selected_timeline_items",
-          "_video_track_index", "pick_export_item"]
+          "_video_track_index", "pick_export_items", "pick_export_item"]
 
 
 def extract(path, names):
@@ -161,6 +161,174 @@ ok = pick is None
 print(f"  [{'ok  ' if ok else 'FAIL'}] nothing selected and no playhead -> None")
 if not ok:
     fails.append("no clip at all")
+
+# ---------------------------------------------------------------------------
+# Full module extraction + generator tests (v1.4)
+# ---------------------------------------------------------------------------
+print("\n--- v1.4 extractor, multi-select, Python & TCL generator checks ---")
+full_ns = {"_NUKE_EXPORT_IMPORTED": True}
+with open(SCRIPT, "r", encoding="utf-8") as _fh:
+    exec(compile(_fh.read(), SCRIPT, "exec"), full_ns)
+
+
+def check_eq(label, got, want):
+    ok = (got == want)
+    print(f"  [{'ok  ' if ok else 'FAIL'}] {label}")
+    if not ok:
+        fails.append(label)
+        print(f"           got={got!r}, want={want!r}")
+
+
+def check_in(label, needle, haystack):
+    ok = (needle in haystack)
+    print(f"  [{'ok  ' if ok else 'FAIL'}] {label}")
+    if not ok:
+        fails.append(label)
+        print(f"           missing {needle!r}")
+
+
+def check_not_in(label, needle, haystack):
+    ok = (needle not in haystack)
+    print(f"  [{'ok  ' if ok else 'FAIL'}] {label}")
+    if not ok:
+        fails.append(label)
+        print(f"           unexpected {needle!r}")
+
+
+class StubMPI:
+    def __init__(self, props):
+        self._props = props
+
+    def GetClipProperty(self, k):
+        return self._props.get(k)
+
+
+class StubTimelineItem:
+    def __init__(self, mpi, start=100, end=150, left=10, name="SH_0010", speed=100.0):
+        self._mpi = mpi
+        self._start = start
+        self._end = end
+        self._left = left
+        self._name = name
+        self._speed = speed
+
+    def GetMediaPoolItem(self):
+        return self._mpi
+
+    def GetStart(self):
+        return self._start
+
+    def GetEnd(self):
+        return self._end
+
+    def GetLeftOffset(self):
+        return self._left
+
+    def GetName(self):
+        return self._name
+
+    def GetSpeed(self):
+        return {"Percentage": self._speed}
+
+
+class StubTL:
+    def __init__(self, fps="25", df="0", sel=None):
+        self._fps = fps
+        self._df = df
+        self._sel = sel or []
+
+    def GetSetting(self, k):
+        if k == "timelineFrameRate":
+            return self._fps
+        if k == "timelineDropFrameTimecode":
+            return self._df
+        return ""
+
+    def GetSelectedClips(self):
+        return self._sel
+
+    def GetCurrentVideoItem(self):
+        return None
+
+
+# 1. Video filename ending in digits is NOT turned into ####
+mov_mpi = StubMPI({
+    "File Path": r"D:\Shoots\E005C103_260506AE_58.mov",
+    "Reel Name": 'Reel "A"',
+    "Resolution": "3840x2160",
+    "FPS": "25",
+    "Frames": "200",
+})
+mov_item = StubTimelineItem(mov_mpi, start=90000, end=90050, left=10, name="SH_0010")
+mov_clip = full_ns["get_selected_clip_data"](StubTL(), mov_item)
+check_eq("video ending in _58.mov keeps exact nuke_path",
+         mov_clip.nuke_path, "D:/Shoots/E005C103_260506AE_58.mov")
+check_eq("video first_frame is 1", mov_clip.first_frame, 1)
+check_eq("video last_frame is 200", mov_clip.last_frame, 200)
+check_eq("video start_frame is 10", mov_clip.start_frame, 10)
+check_eq("video end_frame is 60", mov_clip.end_frame, 60)
+
+# 2. Single numbered EXR sequence computes first_frame=1001, last_frame=1120, start_frame=1010
+exr_mpi = StubMPI({
+    "File Path": r"D:\Plates\shot_1001.exr",
+    "Reel Name": "A001C001",
+    "Resolution": "4096x2160",
+    "FPS": "24",
+    "Frames": "120",
+})
+exr_item = StubTimelineItem(exr_mpi, start=86400, end=86440, left=10, name="SH_0020")
+exr_clip = full_ns["get_selected_clip_data"](StubTL("24"), exr_item)
+check_eq("EXR sequence detects #### path", exr_clip.nuke_path, "D:/Plates/shot_####.exr")
+check_eq("EXR sequence first_frame is 1001", exr_clip.first_frame, 1001)
+check_eq("EXR sequence last_frame is first + dur - 1 (1120)", exr_clip.last_frame, 1120)
+check_eq("EXR sequence start_frame offset by first_frame-1 (1010)", exr_clip.start_frame, 1010)
+check_eq("EXR sequence end_frame is 1050", exr_clip.end_frame, 1050)
+
+# 3. Bracketed EXR sequence [1001-1120]
+brk_mpi = StubMPI({
+    "File Path": r"D:\Plates\shot_[1001-1120].exr",
+    "Reel Name": "A001C002",
+    "Resolution": "2048x858",
+    "FPS": "24",
+})
+brk_clip = full_ns["get_selected_clip_data"](StubTL("24"), StubTimelineItem(brk_mpi, 86400, 86430, 5))
+check_eq("bracketed EXR path -> ####", brk_clip.nuke_path, "D:/Plates/shot_####.exr")
+check_eq("bracketed EXR first_frame", brk_clip.first_frame, 1001)
+check_eq("bracketed EXR last_frame", brk_clip.last_frame, 1120)
+check_eq("bracketed EXR start_frame", brk_clip.start_frame, 1005)
+check_eq("bracketed EXR end_frame", brk_clip.end_frame, 1035)
+
+# 4. Python & TCL generation checks (off-by-1 fix, origfirst, escaping, use_clip_name, multi-clip)
+NukeSettings = full_ns["NukeSettings"]
+cfg_py = NukeSettings(handles=12, use_clip_name=True, set_project_settings=True, output_mode="Python")
+py_code = full_ns["generate_nuke_python"](mov_clip, cfg_py)
+# clip_length = 50 -> 1001 + 50 - 1 + 12 = 1062 (not 1063!)
+check_in("Python project last_frame has no +1 off-by-1 (1062)", '"last_frame"].setValue(1062)', py_code)
+check_in("Python ModifyMetaData guarded against failure", "if metadata_node is not None:", py_code)
+check_in("Python use_clip_name node naming", 'Read_SH_0010', py_code)
+check_in("Python valid syntax compiles cleanly", "import nuke", py_code)
+try:
+    compile(py_code, "<nuke_py>", "exec")
+    print("  [ok  ] generated Python code compiles without syntax errors")
+except SyntaxError as exc:
+    fails.append(f"generated Python SyntaxError: {exc}")
+    print(f"  [FAIL] generated Python SyntaxError: {exc}")
+
+tcl_code = full_ns["generate_nuke_tcl"](exr_clip, NukeSettings(handles=8, use_clip_name=True, output_mode="TCL"))
+check_in("TCL Read has origfirst 1001", " origfirst 1001", tcl_code)
+check_in("TCL uses timeline shot name", ' name "ShotSetup_SH_0020"', tcl_code)
+check_in("TCL includes exr/shotName metadata", "{set exr/shotName SH_0020}", tcl_code)
+
+multi_tcl = full_ns["generate_nuke_tcl_multi"]([mov_clip, exr_clip], NukeSettings(handles=10, use_clip_name=False, output_mode="TCL"))
+check_in("Multi TCL places clip 1 at xpos 0", " xpos 0", multi_tcl)
+check_in("Multi TCL places clip 2 at xpos 250", " xpos 250", multi_tcl)
+check_in("Multi TCL names ShotSetup1 & ShotSetup2", "name \"ShotSetup2\"", multi_tcl)
+
+v1a = Item("a", "video", 1, 200)
+v2b = Item("b", "video", 2, 100)
+multi_picks = ns["pick_export_items"](Timeline([v1a, v2b]), multi=True)
+check_eq("pick_export_items(multi=True) returns both in start order",
+         [p.item for p in multi_picks], [v2b, v1a])
 
 # ---------------------------------------------------------------------------
 # Live

@@ -20,52 +20,36 @@
 """
 Render Scaled Plates.py
 ───────────────────────
-Version: 1.0
+Version: 1.1
 
 Queues every active plate of the current timeline for rendering at a reduced
-resolution, in Individual Clips mode.
+resolution, in Individual Clips mode (or builds the render timelines without
+queuing).
 
-The rule is one of:
-  * Height  - every plate scaled to a fixed height, width follows the aspect
-  * Width   - every plate scaled to a fixed width, height follows the aspect
-  * Factor  - every plate scaled by a factor (0.5 = half resolution)
-
-Plates of different sizes come out at different resolutions under the same
-rule (height 1080 makes 4096x2160 into 2048x1080 but 3840x2160 into
-1920x1080), so the plates are grouped by the resolution they come out at and
-each group gets its own "render timeline", named <base>_<W>x<H>, at that
-resolution. Each one is queued as a render job with the chosen preset; only
-the output resolution (and the target folder) is overridden.
-
-Plates are never scaled up unless asked: one already smaller than the target
-keeps its native size and lands in its own native-resolution group.
-
-Scope: the clips selected on the timeline (Resolve 21.0.4+, every enabled
-video clip when nothing is selected), every enabled video clip, or every
-enabled video clip touching the timeline's In-Out range. Each plate covers the source range the
-edit uses, with retimes flattened to 100% (a reversed or constant-speed
-retime covers every frame it plays). Uses of the same source that overlap are
-merged into one plate.
-
-Render timelines carry a record of how they were made, so the script finds
-them again later: Re-submit mode re-queues them without rebuilding.
+Scale rules:
+  * Height   - scale to a fixed height, width follows display aspect
+  * Width    - scale to a fixed width, height follows display aspect
+  * Factor   - scale by a factor (0.5 or 50% = half resolution)
+  * Longest  - scale so the longest edge equals target pixels
+  * Fit      - scale proportionally to fit within WxH (e.g. 1920x1080)
 
 Run from:  Workspace ▸ Scripts
 """
 
 from __future__ import annotations
 
+import csv
 import io
 import json
+import math
 import os
+import platform
 import re
 import sys
 from datetime import datetime, timezone
 
 TOOL_NAME = "Render Scaled Plates"
-# Keep in step with the "Version:" line in the docstring above; this is what
-# gets recorded into each render timeline's manifest.
-TOOL_VERSION = "1.0"
+TOOL_VERSION = "1.1"
 
 MANIFEST_KEY = "RCT_RenderScaledPlates"
 MANIFEST_MARKER_NAME = "Render Scaled Plates"
@@ -73,11 +57,14 @@ MANIFEST_MARKER_PREFIX = "RCT_RSP:"
 MANIFEST_MARKER_COLOR = "Cream"
 RENDER_BIN_NAME = "Render Timelines"
 
-MODES = ("height", "width", "factor")
-# What the value field starts at for each rule, until the user has used it.
-DEFAULT_VALUES = {"height": "2160", "width": "4096", "factor": "0.5"}
-# The factor slider runs 1.0 down to 0.0 in steps of SLIDER_STEPS; its lowest
-# position is one step, because a factor of 0 is not a size.
+MODES = ("height", "width", "factor", "longest", "fit")
+DEFAULT_VALUES = {
+    "height": "2160",
+    "width": "4096",
+    "factor": "0.5",
+    "longest": "2048",
+    "fit": "1920x1080",
+}
 SLIDER_STEPS = 100
 SCOPES = ("selection", "all", "inout")
 SCOPE_LABELS = {
@@ -85,47 +72,92 @@ SCOPE_LABELS = {
     "all": "All enabled clips",
     "inout": "Enabled clips between In and Out",
 }
-MODE_LABELS = {"height": "Scale to height", "width": "Scale to width",
-               "factor": "Scale by factor"}
+MODE_LABELS = {
+    "height": "Scale to height",
+    "width": "Scale to width",
+    "factor": "Scale by factor",
+    "longest": "Longest edge",
+    "fit": "Fit within (WxH)",
+}
 EXISTING_POLICIES = ("reuse", "replace", "new")
 EXISTING_LABELS = {
-    "reuse": "Re-use it (queue without rebuilding)",
+    "reuse": "Re-use if unchanged (queue without rebuilding)",
     "replace": "Replace it (delete and rebuild)",
     "new": "Build a new one alongside (_v2, _v3 ...)",
 }
+PAR_MODES = ("square", "preserve")
+PAR_MODE_LABELS = {
+    "square": "Desqueeze to square pixels",
+    "preserve": "Preserve native PAR",
+}
+INPUT_SCALING_MODES = ("scaleToFit", "scaleToCrop")
+INPUT_SCALING_LABELS = {
+    "scaleToFit": "Fit entire frame (scaleToFit)",
+    "scaleToCrop": "Fill frame & crop sub-pixel edges (scaleToCrop)",
+}
 CURRENT_SETTINGS = "<current render settings>"
-# How rendered files are named. "preset" leaves the preset's own naming alone;
-# the others replace its custom name with a Resolve naming token.
 FILE_NAMINGS = ("preset", "source", "clip")
 FILE_NAMING_LABELS = {
     "preset": "From the render preset",
     "source": "Source name (the media file's name)",
-    "clip": "Clip name (as named in the Media Pool)",
+    "clip": "Clip name (carries timeline shot names through)",
 }
 FILE_NAMING_TOKENS = {"source": "%{Source Name}", "clip": "%{Clip Name}"}
+RESOLVE_COLORS = (
+    "", "Orange", "Apricot", "Yellow", "Lime", "Olive", "Green", "Teal",
+    "Navy", "Blue", "Purple", "Violet", "Pink", "Tan", "Beige", "Brown", "Chocolate",
+)
+RESOLVE_FLAG_COLORS = (
+    "", "Blue", "Cyan", "Green", "Yellow", "Red", "Pink", "Purple", "Fuchsia",
+    "Rose", "Lavender", "Sky", "Mint", "Lemon", "Sand", "Cocoa", "Cream",
+)
 
-# AppendToTimeline can place a clip a frame off from the requested source range;
-# see Generate All Clips Timeline PRO for the measurements behind this.
 SLIP_RETRY_LIMIT = 2
 
-PREFS_FILE = os.path.join(
-    os.environ.get("APPDATA") or os.path.expanduser("~"),
-    "ResolveConformTools", "render_scaled_plates.json")
+
+def _default_prefs_file() -> str:
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys_name == "Darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "ResolveConformTools", "render_scaled_plates.json")
+
+
+PREFS_FILE = _default_prefs_file()
 
 
 # ---------------------------------------------------------------------------
-# Pure helpers (no Resolve objects; tests/test_part_j.py extracts these)
+# Pure helpers
 # ---------------------------------------------------------------------------
+
+def _get_resolve():
+    res = globals().get("resolve")
+    if res is not None:
+        return res
+    try:
+        import DaVinciResolveScript as dvr  # type: ignore
+        res = dvr.scriptapp("Resolve")
+        if res is not None:
+            return res
+    except Exception:
+        pass
+    bmd_obj = globals().get("bmd")
+    if bmd_obj is not None:
+        try:
+            return bmd_obj.scriptapp("Resolve")
+        except Exception:
+            pass
+    return None
+
 
 def parse_resolution(text):
-    """'3840x2160' -> (3840, 2160), or None.
-
-    The combined "Resolution" clip property is the one to read: on 21.0.4.5
-    "Resolution X" and "Resolution Y" return None for ordinary video clips.
-    """
+    """'3840x2160' -> (3840, 2160), or None."""
     if not text:
         return None
-    m = re.match(r"^\s*(\d+)\s*[xX×]\s*(\d+)", str(text))
+    m = re.match(r"^\s*(\d+)\s*[xX×]\s*(\d+)\s*$", str(text))
     if not m:
         return None
     w, h = int(m.group(1)), int(m.group(2))
@@ -134,42 +166,100 @@ def parse_resolution(text):
     return w, h
 
 
+def parse_par(par_value) -> float:
+    """Parse Resolve PAR property ('Square', '1.0', '2.0', 'Anamorphic 2x') -> float."""
+    if not par_value:
+        return 1.0
+    s = str(par_value).strip().lower()
+    if not s or s == "square":
+        return 1.0
+    if "cinemascope" in s or "anamorphic" in s:
+        m = re.search(r"(\d+(?:\.\d+)?)", s)
+        return float(m.group(1)) if m else 2.0
+    try:
+        val = float(s)
+        return val if (math.isfinite(val) and val > 0) else 1.0
+    except ValueError:
+        return 1.0
+
+
 def round_even(value):
-    """Nearest even integer (halves round up), at least 2. Most codecs refuse
-    odd dimensions. Not round(): it rounds halves to even, so 429 became 428."""
-    n = int(float(value) / 2.0 + 0.5) * 2
+    """Nearest even integer (halves round up), at least 2."""
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError("dimension must be finite")
+    n = int(val / 2.0 + 0.5) * 2
     return max(2, n)
 
 
-def compute_target(src_w, src_h, mode, value, allow_upscale=False):
-    """Target (w, h, note) for a plate of src_w x src_h under the rule.
-
-    Both output dimensions are even; the one the rule does not fix follows
-    the source aspect. note is "" normally, "native" when the plate is
-    smaller than the target and upscaling is off (it keeps its own size), or
-    "same" when the rule asks for the size the plate already has.
-    """
+def compute_target(src_w, src_h, mode, value, allow_upscale=False,
+                   par=1.0, par_mode="square"):
+    """Target (w, h, note) for a plate of src_w x src_h under the rule."""
+    if src_w <= 0 or src_h <= 0:
+        raise ValueError("source dimensions must be positive")
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}")
+
+    par_val = float(par) if (par and math.isfinite(float(par)) and float(par) > 0) else 1.0
+    disp_w = src_w * par_val if par_mode == "square" else float(src_w)
+
+    if mode == "fit":
+        if isinstance(value, (tuple, list)) and len(value) == 2:
+            box_w, box_h = float(value[0]), float(value[1])
+        else:
+            parsed = parse_resolution(str(value))
+            if not parsed:
+                raise ValueError("fit target must look like 1920x1080")
+            box_w, box_h = float(parsed[0]), float(parsed[1])
+        if box_w <= 0 or box_h <= 0 or not (math.isfinite(box_w) and math.isfinite(box_h)):
+            raise ValueError("fit dimensions must be greater than zero")
+        scale = min(box_w / disp_w, box_h / src_h)
+        if scale > 1.0 and not allow_upscale:
+            if par_mode == "square" and abs(par_val - 1.0) > 1e-3:
+                return round_even(disp_w), round_even(src_h), "native"
+            return src_w, src_h, "native"
+        w = min(round_even(box_w), round_even(disp_w * scale))
+        h = min(round_even(box_h), round_even(src_h * scale))
+        if (w, h) == (src_w, src_h):
+            return w, h, "same"
+        return w, h, ""
+
     value = float(value)
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         raise ValueError("the scale value must be greater than zero")
+
     if mode == "height":
         scale = value / src_h
     elif mode == "width":
-        scale = value / src_w
+        scale = value / disp_w
+    elif mode == "longest":
+        scale = value / max(disp_w, float(src_h))
     else:
         scale = value
 
     if scale > 1.0 and not allow_upscale:
+        if par_mode == "square" and abs(par_val - 1.0) > 1e-3:
+            return round_even(disp_w), round_even(src_h), "native"
         return src_w, src_h, "native"
 
     if mode == "height":
-        w, h = round_even(src_w * scale), round_even(value)
+        h = round_even(value)
+        w = round_even(disp_w * (h / src_h))
     elif mode == "width":
-        w, h = round_even(value), round_even(src_h * scale)
+        w = round_even(value)
+        h = round_even(src_h * (w / disp_w))
+    elif mode == "longest":
+        if disp_w >= src_h:
+            w = round_even(value)
+            h = round_even(src_h * (w / disp_w))
+        else:
+            h = round_even(value)
+            w = round_even(disp_w * (h / src_h))
     else:
-        w, h = round_even(src_w * scale), round_even(src_h * scale)
+        if abs(scale - 1.0) < 1e-9 and not allow_upscale and abs(par_val - 1.0) <= 1e-3:
+            if src_w % 2 != 0 or src_h % 2 != 0:
+                return src_w, src_h, "same"
+        w, h = round_even(disp_w * scale), round_even(src_h * scale)
 
     if (w, h) == (src_w, src_h):
         return w, h, "same"
@@ -177,13 +267,7 @@ def compute_target(src_w, src_h, mode, value, allow_upscale=False):
 
 
 def merge_plate_ranges(plates):
-    """Merge uses of the same source whose ranges overlap or touch.
-
-    plates: dicts with "key", "start", "end" (inclusive) and "order". Returns
-    new dicts (the first plate's fields win) with the union range, the
-    lowest order, and "uses" counting how many edit uses went into it.
-    Input dicts are not modified.
-    """
+    """Merge uses of the same source whose ranges overlap or touch."""
     by_key = {}
     for plate in plates:
         by_key.setdefault(plate["key"], []).append(plate)
@@ -194,7 +278,10 @@ def merge_plate_ranges(plates):
         for plate in group:
             if current is not None and plate["start"] <= current["end"] + 1:
                 current["end"] = max(current["end"], plate["end"])
-                current["order"] = min(current["order"], plate["order"])
+                if plate["order"] < current["order"]:
+                    current["order"] = plate["order"]
+                    if plate.get("timeline_name"):
+                        current["timeline_name"] = plate["timeline_name"]
                 current["uses"] += plate.get("uses", 1)
                 continue
             if current is not None:
@@ -208,7 +295,7 @@ def merge_plate_ranges(plates):
 
 
 def group_by_resolution(plates):
-    """{(w, h): [plates in order]} keyed by each plate's "target"."""
+    """{(w, h): [plates in order]} keyed by each plate's 'target'."""
     groups = {}
     for plate in sorted(plates, key=lambda p: p["order"]):
         groups.setdefault(tuple(plate["target"]), []).append(plate)
@@ -220,13 +307,11 @@ def resolution_label(w, h):
 
 
 def render_timeline_name(base, w, h):
-    """'Shots' + 1920x1080 -> 'Shots_1920x1080'."""
     base = (base or "").strip() or "Plates"
     return f"{base}_{resolution_label(w, h)}"
 
 
 def unique_name(name, taken):
-    """name, or name_v2, name_v3 ... whichever is not in `taken`."""
     if name not in taken:
         return name
     n = 2
@@ -236,7 +321,6 @@ def unique_name(name, taken):
 
 
 def target_dir_for(base_dir, w, h, per_resolution_subfolders):
-    """Where a group's files go. '' means: leave the preset's folder alone."""
     base_dir = (base_dir or "").strip()
     if not base_dir:
         return ""
@@ -250,7 +334,9 @@ def utc_now_iso():
 
 
 def build_manifest(*, base_name, width, height, mode, value, allow_upscale,
-                   source_name, source_uid, clip_count, now_iso):
+                   source_name, source_uid, clip_count, now_iso,
+                   copy_grades=False, merge=True, export_audio=False,
+                   handles=0, par_mode="square", par_value="square"):
     return {
         "tool": TOOL_NAME,
         "tool_version": TOOL_VERSION,
@@ -260,6 +346,12 @@ def build_manifest(*, base_name, width, height, mode, value, allow_upscale,
         "rule": {"mode": mode, "value": value, "allow_upscale": bool(allow_upscale)},
         "source_timeline": {"name": source_name, "uid": source_uid},
         "clip_count": int(clip_count),
+        "copy_grades": bool(copy_grades),
+        "merge": bool(merge),
+        "export_audio": bool(export_audio),
+        "handles": int(handles),
+        "par_mode": par_mode,
+        "par_value": str(par_value or "square"),
         "created_utc": now_iso,
         "last_queued_utc": None,
         "last_preset": None,
@@ -283,84 +375,85 @@ def decode_manifest(text):
         return None
     if not isinstance(data, dict) or data.get("tool") != TOOL_NAME:
         return None
+    if "schema" in data and (isinstance(data["schema"], bool) or data["schema"] != 1):
+        return None
     res = data.get("resolution")
     if (not isinstance(res, list) or len(res) != 2
-            or not all(isinstance(v, int) and v > 0 for v in res)):
+            or not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in res)):
         return None
     return data
 
 
-def normalise_source_range(raw_start, raw_end, duration):
-    """Inclusive (start, end) of the source frames a timeline item uses.
-
-    Reversed clips report start > end, so the range is normalised. A clip
-    AppendToTimeline placed can echo back the EXCLUSIVE end instead of the
-    inclusive one (21.0.4.5 always, 21.2.0.6 sometimes); an exact one-frame
-    overhang over the duration is that form and is taken back off. Retimed
-    clips have a duration unrelated to their span and are left alone, as are
-    frame holds (span 0 or 1).
-    """
+def normalise_source_range(raw_start, raw_end, duration, speed_pct=None):
+    """Inclusive (start, end) of the source frames a timeline item uses."""
     start, end = min(raw_start, raw_end), max(raw_start, raw_end)
     reversed_clip = raw_start > raw_end
-    if (not reversed_clip and end - start > 1 and duration is not None
+    is_unity = (speed_pct is None or abs(float(speed_pct) - 100.0) < 0.05)
+    if (not reversed_clip and is_unity and end - start > 1 and duration is not None
             and end - start + 1 - int(duration) == 1):
         end -= 1
     return start, end
 
 
 def parse_scale_value(mode, text):
-    """The rule's value from the GUI text: an int for height/width, a float
-    for factor (which also accepts '50%'). Raises ValueError with a message
-    fit for the user."""
+    """Parse scale rule GUI text. Raises ValueError for invalid/non-finite input."""
     text = (text or "").strip().replace(",", ".")
     if not text:
         raise ValueError("enter a value for the scale rule")
+    if mode == "fit":
+        res = parse_resolution(text)
+        if not res:
+            raise ValueError("fit target must look like 1920x1080")
+        return f"{res[0]}x{res[1]}"
     if mode == "factor":
         pct = text.endswith("%")
-        num = float(text.rstrip("%").strip())
+        body = text[:-1].strip() if pct else text
+        if "%" in body:
+            raise ValueError("enter a valid factor (e.g. 0.5 or 50%)")
+        num = float(body)
         if pct:
             num /= 100.0
-        if num <= 0:
+        if not math.isfinite(num) or num <= 0:
             raise ValueError("the factor must be greater than zero")
         return num
     num = float(text)
-    if num < 2 or num != int(num):
+    if not math.isfinite(num) or num < 2 or num != int(num):
         raise ValueError(f"the {mode} must be a whole number of pixels (2 or more)")
     return int(num)
 
 
 def initial_values(saved):
-    """The value field's text for each rule: what the user last used for that
-    rule (prefs "values"), else DEFAULT_VALUES."""
     values = dict(DEFAULT_VALUES)
     if isinstance(saved, dict):
         for mode in MODES:
             text = saved.get(mode)
             if isinstance(text, str) and text.strip():
-                values[mode] = text.strip()
+                try:
+                    parse_scale_value(mode, text)
+                    values[mode] = text.strip()
+                except ValueError:
+                    pass
     return values
 
 
 def factor_to_slider(factor):
-    """Slider position for a factor, clamped to 1..SLIDER_STEPS."""
-    pos = int(float(factor) * SLIDER_STEPS + 0.5)
+    val = float(factor)
+    if not math.isfinite(val):
+        raise ValueError("factor must be finite")
+    pos = int(val * SLIDER_STEPS + 0.5)
     return max(1, min(SLIDER_STEPS, pos))
 
 
 def slider_to_factor_text(pos):
-    """Value-field text for a slider position: 50 -> '0.5', 100 -> '1'."""
     pos = max(1, min(SLIDER_STEPS, int(pos)))
     return f"{pos / SLIDER_STEPS:g}"
 
 
 def custom_name_for(naming):
-    """The CustomName render setting for a file-naming choice, or None to
-    keep the preset's. Unknown choices keep the preset's too."""
     return FILE_NAMING_TOKENS.get(naming)
 
 
 def plan_lines(groups, base_name):
-    """Human-readable plan, one block per render timeline."""
     lines = []
     for (w, h), plates in sorted(groups.items(), key=lambda kv: (-kv[0][1], -kv[0][0])):
         lines.append(f"{render_timeline_name(base_name, w, h)}  "
@@ -378,19 +471,16 @@ def plan_lines(groups, base_name):
 
 
 def mark_range(marks, timeline_start):
-    """Absolute (in, out) record frames of a timeline's In/Out marks, out
-    INCLUSIVE, from Timeline.GetMarkInOut(). A side that is not set is None
-    (open). None when neither mark is set.
-
-    Measured on 21.2.0.6: the marks are offsets from GetStartFrame(), with Out
-    inclusive. Marks of 25-45 on a timeline starting at 86400 made a render
-    job of 86425-86445. The video marks are used; audio ones fill in only if
-    the video ones are missing.
-    """
+    """Absolute (in, out) record frames of In/Out marks (out INCLUSIVE), or None."""
     if not isinstance(marks, dict):
         return None
-    side = marks.get("video") or marks.get("audio") or {}
-    if not isinstance(side, dict):
+    v = marks.get("video")
+    a = marks.get("audio")
+    if isinstance(v, dict) and (v.get("in") is not None or v.get("out") is not None):
+        side = v
+    elif isinstance(a, dict):
+        side = a
+    else:
         return None
     start = int(timeline_start or 0)
     m_in, m_out = side.get("in"), side.get("out")
@@ -401,9 +491,6 @@ def mark_range(marks, timeline_start):
 
 
 def overlaps_range(rec_start, rec_end, in_out):
-    """True if a clip at record [rec_start, rec_end) touches the inclusive
-    In-Out range. A partly covered clip counts and comes in whole, because a
-    plate is the whole shot."""
     if rec_start is None or rec_end is None:
         return False
     lo, hi = in_out
@@ -419,8 +506,27 @@ def range_label(in_out):
     return f"{'start' if lo is None else lo}-{'end' if hi is None else hi}"
 
 
+def summary_headline(action, built, queued, wanted, rendering, dry_run, failed_builds=0):
+    """One line saying what a run did, for the summary window."""
+    if dry_run:
+        return "Dry run: nothing was changed. The plan is below."
+    parts = []
+    if action == "create":
+        msg = f"Built or re-used {built} render timeline(s)"
+        if failed_builds:
+            msg += f" ({failed_builds} failed)"
+        parts.append(msg)
+    parts.append(f"queued {queued} of {wanted} job(s)")
+    if rendering is True:
+        parts.append("rendering started")
+    elif rendering is False:
+        parts.append("rendering did NOT start")
+    text = ", ".join(parts)
+    return text[0].upper() + text[1:] + "."
+
+
 # ---------------------------------------------------------------------------
-# Preferences (per user, outside the project)
+# Preferences
 # ---------------------------------------------------------------------------
 
 def load_prefs():
@@ -434,9 +540,12 @@ def load_prefs():
 
 def save_prefs(prefs):
     try:
-        os.makedirs(os.path.dirname(PREFS_FILE), exist_ok=True)
-        with open(PREFS_FILE, "w", encoding="utf-8") as fh:
+        parent = os.path.dirname(PREFS_FILE)
+        os.makedirs(parent, exist_ok=True)
+        tmp = f"{PREFS_FILE}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(prefs, fh, indent=2)
+        os.replace(tmp, PREFS_FILE)
     except Exception as exc:
         print(f"  NOTE: could not save preferences ({exc})")
 
@@ -446,11 +555,6 @@ def save_prefs(prefs):
 # ---------------------------------------------------------------------------
 
 def _call(obj, name, *args, default=None):
-    """obj.name(*args), or default if the method is missing or raises.
-
-    The Resolve bridge answers unknown attributes with None instead of
-    raising, so a missing API looks like a call that returned nothing.
-    """
     fn = getattr(obj, name, None)
     if not callable(fn):
         return default
@@ -464,15 +568,53 @@ def item_uid(item):
     return _call(item, "GetUniqueId") or None
 
 
-def collect_plates(timeline, *, mode, value, allow_upscale, scope="selection"):
-    """Read the plates off `timeline`.
+def _item_speed_pct(item):
+    sp = _call(item, "GetSpeed")
+    if isinstance(sp, dict) and sp.get("Percentage") is not None:
+        try:
+            return float(sp["Percentage"])
+        except (TypeError, ValueError):
+            pass
+    return None
 
-    scope is one of SCOPES: "selection" (the selected clips, or every enabled
-    clip when nothing is selected), "all" (every enabled clip) or "inout"
-    (every enabled clip touching the In-Out range; nothing if no marks).
-    Returns (plates, scope_label, skipped) where skipped lists
-    (name, reason) for clips that could not become a plate.
-    """
+
+def _transition_handles_for_track(items):
+    """Map clip_index -> (head_rec_frames, tail_rec_frames) from adjacent transitions."""
+    out = {}
+    transitions = []
+    for idx, it in enumerate(items):
+        if str(_call(it, "GetType", default="") or "").lower() == "transition":
+            s, e = _call(it, "GetStart"), _call(it, "GetEnd")
+            if s is not None and e is not None and e > s:
+                transitions.append((int(s), int(e)))
+    if not transitions:
+        return out
+    for idx, it in enumerate(items):
+        if str(_call(it, "GetType", default="") or "").lower() == "transition":
+            continue
+        cs, ce = _call(it, "GetStart"), _call(it, "GetEnd")
+        if cs is None or ce is None:
+            continue
+        cs, ce = int(cs), int(ce)
+        head = tail = 0
+        for ts, te in transitions:
+            if ts < cs < te:
+                head = max(head, cs - ts)
+            elif ts == cs and te <= ce:
+                head = max(head, te - ts)
+            if ts < ce < te:
+                tail = max(tail, te - ce)
+            elif te == ce and ts >= cs:
+                tail = max(tail, te - ts)
+        if head or tail:
+            out[idx] = (head, tail)
+    return out
+
+
+def _collect_raw_clips(timeline, *, scope="selection",
+                       track_filter=None, clip_color="", flag_color="",
+                       include_transitions=False):
+    """Query Resolve once for usable clips in scope (cached by the UI)."""
     if scope not in SCOPES:
         raise ValueError(f"unknown scope {scope!r}")
     in_out = None
@@ -480,7 +622,8 @@ def collect_plates(timeline, *, mode, value, allow_upscale, scope="selection"):
         in_out = mark_range(_call(timeline, "GetMarkInOut", default=None),
                             _call(timeline, "GetStartFrame", default=0))
         if in_out is None:
-            return [], "no In or Out mark is set on the timeline", []
+            return [], "no In or Out mark is set on the timeline", [], 0, False
+
     selected = []
     if scope == "selection":
         selected = _call(timeline, "GetSelectedClips", default=[]) or []
@@ -494,72 +637,184 @@ def collect_plates(timeline, *, mode, value, allow_upscale, scope="selection"):
             selected_uids.add(uid)
     use_sel = bool(selected_uids)
 
-    plates, skipped = [], []
-    enabled_total = 0  # what "All enabled clips" would consider, for the label
+    records, skipped = [], []
+    enabled_total = 0
     track_count = _call(timeline, "GetTrackCount", "video", default=0) or 0
     for track_index in range(1, int(track_count) + 1):
+        if track_filter and track_index not in track_filter:
+            continue
         track_on = _call(timeline, "GetIsTrackEnabled", "video", track_index, default=True)
         items = _call(timeline, "GetItemListInTrack", "video", track_index, default=[]) or []
-        for item in items:
+        tr_handles = _transition_handles_for_track(items) if include_transitions else {}
+
+        for idx, item in enumerate(items):
             if item is None:
                 continue
+            item_type = str(_call(item, "GetType", default="") or "").lower()
+            if item_type == "transition":
+                continue
+
             uid = item_uid(item)
-            if (track_on is not False
-                    and _call(item, "GetClipEnabled", default=True) is not False):
-                enabled_total += 1
-            if use_sel:
-                if uid not in selected_uids:
+            in_selection = (uid in selected_uids) if use_sel else True
+            item_enabled = (track_on is not False and _call(item, "GetClipEnabled", default=True) is not False)
+            if not use_sel and not item_enabled:
+                continue
+            if not use_sel and in_out is not None and not overlaps_range(
+                    _call(item, "GetStart"), _call(item, "GetEnd"), in_out):
+                continue
+            if clip_color and (_call(item, "GetClipColor", default="") or "").lower() != clip_color.lower():
+                continue
+            if flag_color:
+                flags = _call(item, "GetFlagList", default=[]) or []
+                if not any(str(f).lower() == flag_color.lower() for f in flags):
                     continue
-            else:
-                if track_on is False:
-                    continue
-                if _call(item, "GetClipEnabled", default=True) is False:
-                    continue
-                if in_out is not None and not overlaps_range(
-                        _call(item, "GetStart"), _call(item, "GetEnd"), in_out):
-                    continue
+
             name = _call(item, "GetName", default="?") or "?"
             mpi = _call(item, "GetMediaPoolItem")
             if mpi is None:
-                skipped.append((name, "no media (generator, title or transition)"))
+                if in_selection:
+                    skipped.append((name, "no media (generator or title)"))
                 continue
             src_res = parse_resolution(_call(mpi, "GetClipProperty", "Resolution"))
             if src_res is None:
-                skipped.append((name, "no readable resolution (compound or Fusion clip?)"))
+                if in_selection:
+                    skipped.append((name, "no readable resolution (compound or Fusion clip?)"))
                 continue
             raw_start = _call(item, "GetSourceStartFrame")
             raw_end = _call(item, "GetSourceEndFrame")
             if raw_start is None or raw_end is None:
-                skipped.append((name, "no source range"))
+                if in_selection:
+                    skipped.append((name, "no source range"))
                 continue
+
+            if item_enabled:
+                enabled_total += 1
+            if use_sel and not in_selection:
+                continue
+
+            speed_pct = _item_speed_pct(item)
+            duration = _call(item, "GetDuration")
             start, end = normalise_source_range(
-                int(raw_start), int(raw_end), _call(item, "GetDuration"))
+                int(raw_start), int(raw_end), duration, speed_pct=speed_pct)
+            is_reversed = int(raw_start) > int(raw_end)
+            is_retimed = (speed_pct is not None and abs(speed_pct - 100.0) > 0.05) or is_reversed
+            is_still = (str(_call(mpi, "GetClipProperty", "Type") or "").lower() == "still")
+
+            try:
+                m_start_raw = _call(mpi, "GetClipProperty", "Start")
+                media_start = int(m_start_raw) if m_start_raw not in (None, "") else 0
+            except (TypeError, ValueError):
+                media_start = 0
+            try:
+                m_end_raw = _call(mpi, "GetClipProperty", "End")
+                media_end = int(m_end_raw) if m_end_raw not in (None, "") else None
+            except (TypeError, ValueError):
+                media_end = None
+            try:
+                clip_fps = float(_call(mpi, "GetClipProperty", "FPS") or 0) or None
+            except (TypeError, ValueError):
+                clip_fps = None
+
+            head_tr, tail_tr = tr_handles.get(idx, (0, 0))
+            if head_tr or tail_tr:
+                sp_abs = abs(speed_pct) / 100.0 if (speed_pct and speed_pct != 0) else 1.0
+                if is_reversed:
+                    head_tr, tail_tr = tail_tr, head_tr
+                start -= int(math.ceil(head_tr * sp_abs))
+                end += int(math.ceil(tail_tr * sp_abs))
+
+            file_path = _call(mpi, "GetClipProperty", "File Path") or ""
             media_id = _call(mpi, "GetMediaId") or _call(mpi, "GetUniqueId") or name
-            w, h, note = compute_target(src_res[0], src_res[1], mode, value, allow_upscale)
-            par = _call(mpi, "GetClipProperty", "PAR") or ""
-            plates.append({
+            par_raw = _call(mpi, "GetClipProperty", "PAR") or ""
+            media_name = _call(mpi, "GetName", default=name) or name
+            records.append({
                 "key": media_id,
-                "name": _call(mpi, "GetName", default=name) or name,
+                "name": media_name,
+                "timeline_name": name,
+                "file_path": file_path,
                 "mpi": mpi,
                 "item": item,
                 "start": start,
                 "end": end,
+                "media_start": media_start,
+                "media_end": media_end,
                 "order": (int(_call(item, "GetStart", default=0) or 0), track_index),
                 "src_res": src_res,
-                "par": par,
-                "target": (w, h),
-                "note": note,
-                "uses": 1,
+                "par": par_raw,
+                "par_float": parse_par(par_raw),
+                "fps": clip_fps,
+                "is_retimed": is_retimed,
+                "retime_speed": speed_pct,
+                "is_still": is_still,
             })
 
     if use_sel:
-        label = (f"only the {len(plates)} SELECTED clip(s), of {enabled_total} "
+        label = (f"only the {len(records)} SELECTED clip(s), of {enabled_total} "
                  f"enabled; deselect, or choose All enabled clips, to take them all")
     elif in_out is not None:
-        label = (f"{len(plates)} enabled video clip(s) between In and Out "
+        label = (f"{len(records)} enabled video clip(s) between In and Out "
                  f"({range_label(in_out)})")
     else:
-        label = f"all {len(plates)} enabled video clip(s)"
+        label = f"all {len(records)} enabled video clip(s)"
+    return records, label, skipped, enabled_total, use_sel
+
+
+def _apply_rule_to_records(records, *, mode, value, allow_upscale,
+                           handles=0, par_mode="square", tl_fps=None):
+    """Apply scaling rule and frame handles in pure Python."""
+    plates = []
+    h_amt = max(0, int(handles or 0))
+    for rec in records:
+        start = rec["start"]
+        end = rec["end"]
+        if h_amt > 0 and not rec.get("is_still"):
+            start = max(rec.get("media_start", 0), start - h_amt)
+            end = end + h_amt
+            if rec.get("media_end") is not None:
+                end = min(rec["media_end"], end)
+        else:
+            start = max(rec.get("media_start", 0), start)
+            if rec.get("media_end") is not None:
+                end = min(rec["media_end"], end)
+        if end < start:
+            end = start
+
+        w, h, note = compute_target(
+            rec["src_res"][0], rec["src_res"][1], mode, value, allow_upscale,
+            par=rec.get("par_float", 1.0), par_mode=par_mode,
+        )
+        p = dict(rec)
+        p["start"] = start
+        p["end"] = end
+        p["target"] = (w, h)
+        p["note"] = note
+        p["uses"] = 1
+        p["tl_fps"] = tl_fps
+        plates.append(p)
+    return plates
+
+
+def collect_plates(timeline, *, mode, value, allow_upscale, scope="selection",
+                   handles=0, include_transitions=False, par_mode="square",
+                   track_filter=None, clip_color="", flag_color=""):
+    """Read and scale plates from `timeline`."""
+    records, label, skipped, _enabled_total, _use_sel = _collect_raw_clips(
+        timeline, scope=scope, track_filter=track_filter,
+        clip_color=clip_color, flag_color=flag_color,
+        include_transitions=include_transitions,
+    )
+    tl_fps = None
+    try:
+        raw_fps = _call(timeline, "GetSetting", "timelineFrameRate")
+        m = re.match(r"(\d+(?:\.\d+)?)", str(raw_fps or ""))
+        if m:
+            tl_fps = float(m.group(1))
+    except Exception:
+        tl_fps = None
+    plates = _apply_rule_to_records(
+        records, mode=mode, value=value, allow_upscale=allow_upscale,
+        handles=handles, par_mode=par_mode, tl_fps=tl_fps,
+    )
     return plates, label, skipped
 
 
@@ -582,21 +837,37 @@ def timeline_markers(timeline):
     return out
 
 
+def first_free_frame(markers, start=0):
+    f = int(start)
+    while f in markers:
+        f += 1
+    return f
+
+
 def read_manifest(timeline):
-    """The manifest on `timeline`, from its Media Pool item's third-party
-    metadata first, then from the Cream marker. None if it is not ours."""
+    """Read manifest from third-party metadata and Cream marker, preferring newer."""
+    meta_man = None
     mpi = _call(timeline, "GetMediaPoolItem")
     if mpi is not None:
-        manifest = decode_manifest(_call(mpi, "GetThirdPartyMetadata", MANIFEST_KEY))
-        if manifest is not None:
-            return manifest
+        raw = _call(mpi, "GetThirdPartyMetadata", MANIFEST_KEY)
+        if isinstance(raw, dict):
+            raw = raw.get(MANIFEST_KEY)
+        meta_man = decode_manifest(raw)
+
+    marker_man = None
     for data in timeline_markers(timeline).values():
         custom = data.get("customData") or ""
         if custom.startswith(MANIFEST_MARKER_PREFIX):
-            manifest = decode_manifest(custom)
-            if manifest is not None:
-                return manifest
-    return None
+            cand = decode_manifest(custom)
+            if cand is not None:
+                marker_man = cand
+                break
+
+    if meta_man is not None and marker_man is not None:
+        t_meta = meta_man.get("last_queued_utc") or meta_man.get("created_utc") or ""
+        t_mark = marker_man.get("last_queued_utc") or marker_man.get("created_utc") or ""
+        return marker_man if t_mark > t_meta else meta_man
+    return meta_man if meta_man is not None else marker_man
 
 
 def write_manifest(timeline, manifest):
@@ -607,20 +878,23 @@ def write_manifest(timeline, manifest):
     if mpi is not None:
         ok_meta = bool(_call(mpi, "SetThirdPartyMetadata", MANIFEST_KEY, encoded))
 
-    for frame, data in timeline_markers(timeline).items():
+    markers = timeline_markers(timeline)
+    for frame, data in list(markers.items()):
         if (data.get("customData") or "").startswith(MANIFEST_MARKER_PREFIX):
-            _call(timeline, "DeleteMarkerAtFrame", frame)
+            if _call(timeline, "DeleteMarkerAtFrame", frame, default=False):
+                markers.pop(frame, None)
+    marker_frame = first_free_frame(markers, 0)
     w, h = manifest["resolution"]
     src = (manifest.get("source_timeline") or {}).get("name") or "?"
     note = (f"Built by {TOOL_NAME} {manifest.get('tool_version')}\n"
             f"{w}x{h} from '{src}', {manifest.get('clip_count')} plate(s)")
     if manifest.get("last_queued_utc"):
         note += f"\nLast queued {manifest['last_queued_utc']}"
-    ok_marker = bool(_call(timeline, "AddMarker", 0, MANIFEST_MARKER_COLOR,
+    ok_marker = bool(_call(timeline, "AddMarker", marker_frame, MANIFEST_MARKER_COLOR,
                            MANIFEST_MARKER_NAME, note, 1,
                            MANIFEST_MARKER_PREFIX + encoded))
     if not ok_meta and not ok_marker:
-        print(f"  WARNING: could not record '{timeline.GetName()}' as a render "
+        print(f"  WARNING: could not record '{tl_name(timeline)}' as a render "
               f"timeline; Re-submit will not find it.")
     return ok_meta or ok_marker
 
@@ -636,7 +910,6 @@ def list_timelines(project):
 
 
 def find_render_timelines(project):
-    """[(timeline, manifest)] for every render timeline in the project."""
     found = []
     for tl in list_timelines(project):
         manifest = read_manifest(tl)
@@ -660,25 +933,52 @@ def placed_source_range(item):
     return int(start), int(start) + int(duration)
 
 
-def append_plate(media_pool, timeline, plate):
-    """Append one plate (video only), correcting a +-1 frame source slip.
+def _with_linked(item):
+    linked = _call(item, "GetLinkedItems", default=[]) or []
+    items = [item]
+    for ln in linked:
+        if ln is not None and ln is not item:
+            items.append(ln)
+    return items
 
-    Returns (item, status) with status "exact", "corrected", "unfixed" or
-    "error". endFrame is exclusive, hence end + 1.
-    """
+
+def _pick_video_item(placed):
+    for it in placed:
+        tr = _call(it, "GetTrackTypeAndIndex")
+        if not tr or str(tr[0]).lower() == "video":
+            return it
+    return placed[0]
+
+
+def append_plate(media_pool, timeline, plate, *, export_audio=False):
+    """Append one plate, correcting a +-1 frame source slip."""
     target_start, target_end = plate["start"], plate["end"] + 1
     request = {"mediaPoolItem": plate["mpi"], "startFrame": target_start,
-               "endFrame": target_end, "mediaType": 1}
+               "endFrame": target_end}
+    if not export_audio:
+        request["mediaType"] = 1
     try:
         placed = media_pool.AppendToTimeline([request])
     except Exception:
         placed = None
     if not placed:
         return None, "error"
+
+    # Skip timeline-duration-vs-source-frame slip math for stills or FPS-mismatched clips
+    clip_fps = plate.get("fps")
+    tl_fps = plate.get("tl_fps")
+    skip_slip = bool(
+        plate.get("is_still")
+        or plate.get("is_retimed")
+        or (clip_fps and tl_fps and abs(float(clip_fps) - float(tl_fps)) > 0.05)
+    )
+    if skip_slip:
+        return _pick_video_item(placed), "exact"
+
+    media_start = plate.get("media_start", 0)
+    media_end = plate.get("media_end")
     for attempt in range(SLIP_RETRY_LIMIT + 1):
-        if len(placed) != 1:
-            return placed[0], "unfixed"
-        item = placed[0]
+        item = _pick_video_item(placed)
         a_start, a_end = placed_source_range(item)
         if a_start is None:
             return item, "unfixed"
@@ -689,42 +989,67 @@ def append_plate(media_pool, timeline, plate):
             print(f"    WARN: '{plate['name']}' placed at {a_start}-{a_end - 1}, "
                   f"wanted {target_start}-{target_end - 1}")
             return item, "unfixed"
-        if not _call(timeline, "DeleteClips", [item], False, default=False):
+
+        next_start = max(media_start, request["startFrame"] - ds)
+        next_end = request["endFrame"] - de
+        if media_end is not None:
+            next_end = min(media_end + 1, next_end)
+        if next_end <= next_start:
             return item, "unfixed"
-        request["startFrame"] -= ds
-        request["endFrame"] -= de
+
+        to_del = list(placed)
+        for ln in _with_linked(item):
+            if all(ln is not existing for existing in to_del):
+                to_del.append(ln)
+        if not _call(timeline, "DeleteClips", to_del, False, default=False):
+            return item, "unfixed"
+        prev_request = dict(request)
+        request["startFrame"] = next_start
+        request["endFrame"] = next_end
         try:
             placed = media_pool.AppendToTimeline([request])
         except Exception:
             placed = None
         if not placed:
+            try:
+                media_pool.AppendToTimeline([prev_request])
+            except Exception:
+                pass
             return None, "error"
     return None, "error"
 
 
 def fps_text(value):
-    """25.0 -> '25', '23.976' -> '23.976'; '' when unreadable. SetSetting
-    wants a string, and GetSetting answers the frame rate as a float."""
+    if value is None:
+        return ""
+    s = str(value).strip()
+    m = re.match(r"(\d+(?:\.\d+)?)", s)
+    if not m:
+        return ""
     try:
-        return f"{float(value):g}"
+        return f"{float(m.group(1)):g}"
     except (TypeError, ValueError):
         return ""
 
 
-def configure_timeline(timeline, w, h, fps):
+def configure_timeline(timeline, w, h, fps, *, drop_frame="0",
+                       par="square", input_scaling="scaleToFit"):
     settings = [("useCustomSettings", "1")]
-    # A new timeline already has the project's rate, and Resolve refuses to
-    # "change" it to the same value, so only set it when it differs.
     want_fps = fps_text(fps)
-    if want_fps and want_fps != fps_text(_call(timeline, "GetSetting", "timelineFrameRate")):
+    cur_fps = fps_text(_call(timeline, "GetSetting", "timelineFrameRate"))
+    if want_fps and want_fps != cur_fps:
         settings.append(("timelineFrameRate", want_fps))
+    if str(drop_frame) in ("1", "True", "true"):
+        settings.append(("timelineDropFrameTimecode", "1"))
     settings += [
         ("timelineResolutionWidth", str(w)),
         ("timelineResolutionHeight", str(h)),
         ("timelineOutputResMatchTimelineRes", "1"),
         ("timelineOutputResolutionWidth", str(w)),
         ("timelineOutputResolutionHeight", str(h)),
-        ("timelineInputResMismatchBehavior", "scaleToFit"),
+        ("timelinePixelAspectRatio", str(par or "square")),
+        ("timelineOutputPixelAspectRatio", str(par or "square")),
+        ("timelineInputResMismatchBehavior", input_scaling or "scaleToFit"),
     ]
     failed = []
     for key, val in settings:
@@ -735,43 +1060,83 @@ def configure_timeline(timeline, w, h, fps):
     got = (str(_call(timeline, "GetSetting", "timelineResolutionWidth")),
            str(_call(timeline, "GetSetting", "timelineResolutionHeight")))
     if got != (str(w), str(h)):
-        print(f"    WARNING: timeline resolution reads back {got[0]}x{got[1]}, "
-              f"wanted {w}x{h}")
+        print(f"    WARNING: timeline resolution reads back {got[0]}x{got[1]}, wanted {w}x{h}")
     if failed:
         print(f"    NOTE: Resolve refused: {', '.join(failed)}")
 
 
 def build_render_timeline(project, media_pool, name, w, h, plates, *, fps,
-                          copy_grades, manifest):
+                          drop_frame="0", par="square", input_scaling="scaleToFit",
+                          copy_grades, export_audio=False, manifest=None):
     """Create one render timeline and fill it. Returns the timeline or None."""
-    bin_folder = get_or_create_bin(media_pool, RENDER_BIN_NAME)
-    if bin_folder is not None:
-        media_pool.SetCurrentFolder(bin_folder)
-    timeline = media_pool.CreateEmptyTimeline(name)
-    if timeline is None:
-        print(f"  ERROR: could not create timeline '{name}'")
-        return None
-    project.SetCurrentTimeline(timeline)
-    configure_timeline(timeline, w, h, fps)
+    prev_folder = _call(media_pool, "GetCurrentFolder")
+    timeline = None
+    try:
+        bin_folder = get_or_create_bin(media_pool, RENDER_BIN_NAME)
+        if bin_folder is not None:
+            media_pool.SetCurrentFolder(bin_folder)
+        timeline = media_pool.CreateEmptyTimeline(name)
+        if timeline is None:
+            print(f"  ERROR: could not create timeline '{name}'")
+            return None
+        if not project.SetCurrentTimeline(timeline):
+            print(f"  ERROR: could not open newly created timeline '{name}'")
+            _call(media_pool, "DeleteTimelines", [timeline])
+            return None
+        configure_timeline(timeline, w, h, fps, drop_frame=drop_frame,
+                           par=par, input_scaling=input_scaling)
 
-    counts = {}
-    for plate in plates:
-        item, status = append_plate(media_pool, timeline, plate)
-        counts[status] = counts.get(status, 0) + 1
-        if item is None:
-            print(f"    ERROR: could not place '{plate['name']}'")
-            continue
-        if copy_grades:
-            if not _call(plate["item"], "CopyGrades", [item], default=False):
-                print(f"    NOTE: grade not copied for '{plate['name']}'")
-    print(f"    placed: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
-    write_manifest(timeline, manifest)
-    return timeline
+        counts = {}
+        placed_ok = 0
+        for plate in plates:
+            item, status = append_plate(media_pool, timeline, plate, export_audio=export_audio)
+            counts[status] = counts.get(status, 0) + 1
+            if item is None:
+                print(f"    ERROR: could not place '{plate['name']}'")
+                continue
+            placed_ok += 1
+            tl_clip_name = plate.get("timeline_name")
+            if tl_clip_name and tl_clip_name != plate.get("name"):
+                _call(item, "SetName", tl_clip_name)
+            if copy_grades:
+                if not _call(plate["item"], "CopyGrades", [item], default=False):
+                    print(f"    NOTE: grade not copied for '{plate['name']}'")
+                cg = _call(plate["item"], "GetColorGroup")
+                if cg is not None:
+                    _call(item, "AssignToColorGroup", cg)
+        print("    placed: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+        if placed_ok == 0:
+            print(f"  ERROR: 0 plates could be placed onto '{name}'; removing empty timeline.")
+            _call(media_pool, "DeleteTimelines", [timeline])
+            return None
+        if manifest is not None:
+            manifest["clip_count"] = placed_ok
+            write_manifest(timeline, manifest)
+        return timeline
+    finally:
+        if prev_folder is not None:
+            _call(media_pool, "SetCurrentFolder", prev_folder)
+
+
+def _timeline_has_duplicate_names(timeline, naming):
+    if naming not in ("source", "clip"):
+        return False
+    seen = set()
+    items = _call(timeline, "GetItemListInTrack", "video", 1, default=[]) or []
+    for it in items:
+        mpi = _call(it, "GetMediaPoolItem")
+        if naming == "source" and mpi is not None:
+            key = (_call(mpi, "GetClipProperty", "File Path") or _call(mpi, "GetName") or "").lower()
+        else:
+            key = (_call(it, "GetName") or "").lower()
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
 
 
 def queue_timeline(project, timeline, manifest, *, preset, base_dir, subfolders,
-                   export_audio, naming="preset"):
-    """Add one Individual Clips render job for `timeline`. Returns job id or None."""
+                   export_audio, naming="preset", disable_burnin=False):
     w, h = manifest["resolution"]
     if not project.SetCurrentTimeline(timeline):
         print(f"  ERROR: could not open '{tl_name(timeline)}'")
@@ -780,30 +1145,38 @@ def queue_timeline(project, timeline, manifest, *, preset, base_dir, subfolders,
         if not project.LoadRenderPreset(preset):
             print(f"  ERROR: could not load render preset '{preset}'")
             return None
-    # Set the mode after loading: a preset can carry its own mode.
     if not project.SetCurrentRenderMode(0):
         print("  ERROR: could not switch the Deliver page to Individual Clips")
         return None
-    settings = {"SelectAllFrames": True, "FormatWidth": int(w), "FormatHeight": int(h)}
+    settings = {
+        "SelectAllFrames": True,
+        "FormatWidth": int(w),
+        "FormatHeight": int(h),
+        "ExportAudio": bool(export_audio),
+    }
+    if disable_burnin:
+        settings["DataBurnIn"] = "None"
     target = target_dir_for(base_dir, w, h, subfolders)
     if target:
         try:
             os.makedirs(target, exist_ok=True)
+            settings["TargetDir"] = target
         except OSError as exc:
-            print(f"  WARNING: could not create {target} ({exc})")
-        settings["TargetDir"] = target
-    if not export_audio:
-        settings["ExportAudio"] = False
+            print(f"  ERROR: could not create output folder {target}: {exc}")
+            return None
     custom = custom_name_for(naming)
     if custom:
-        # The preset's suffix and subfolder still apply; only the name changes.
         settings["CustomName"] = custom
+    if _timeline_has_duplicate_names(timeline, naming):
+        settings["UseUniqueFilenames"] = True
+        print("    note: enabled unique filenames to prevent overwriting duplicate sources")
     if not project.SetRenderSettings(settings):
         print(f"  ERROR: Resolve refused the render settings for '{tl_name(timeline)}'")
         return None
     job_id = project.AddRenderJob()
     if not job_id:
-        print(f"  ERROR: Resolve did not add a job for '{tl_name(timeline)}'")
+        print(f"  ERROR: Resolve did not add a job for '{tl_name(timeline)}' "
+              f"(check that a target folder is set on the preset or in Target folder)")
         return None
     for job in (_call(project, "GetRenderJobList", default=[]) or []):
         if job.get("JobId") == job_id:
@@ -811,8 +1184,6 @@ def queue_timeline(project, timeline, manifest, *, preset, base_dir, subfolders,
             if got != (int(w), int(h)):
                 print(f"  WARNING: job for '{tl_name(timeline)}' reads back "
                       f"{got[0]}x{got[1]}, wanted {w}x{h}")
-            if job.get("RenderMode") and "individual" not in str(job["RenderMode"]).lower():
-                print(f"  WARNING: job mode reads back '{job['RenderMode']}'")
             break
     manifest["last_queued_utc"] = utc_now_iso()
     manifest["last_preset"] = preset
@@ -823,20 +1194,91 @@ def queue_timeline(project, timeline, manifest, *, preset, base_dir, subfolders,
     return job_id
 
 
+def _manifest_matches_run(manifest, source_uid, group, opts):
+    src = manifest.get("source_timeline") or {}
+    if source_uid and src.get("uid") and src.get("uid") != source_uid:
+        return False
+    if manifest.get("clip_count") != len(group):
+        return False
+    if "copy_grades" in manifest and bool(manifest["copy_grades"]) != bool(opts.get("copy_grades", False)):
+        return False
+    if "merge" in manifest and bool(manifest["merge"]) != bool(opts.get("merge", True)):
+        return False
+    if "export_audio" in manifest and bool(manifest["export_audio"]) != bool(opts.get("export_audio", False)):
+        return False
+    if "handles" in manifest and int(manifest["handles"]) != int(opts.get("handles", 0)):
+        return False
+    if "par_mode" in manifest and manifest["par_mode"] != opts.get("par_mode", "square"):
+        return False
+    rule = manifest.get("rule")
+    if isinstance(rule, dict):
+        if rule.get("mode") != opts.get("mode"):
+            return False
+        if rule.get("value") != opts.get("value"):
+            return False
+        if bool(rule.get("allow_upscale")) != bool(opts.get("allow_upscale", False)):
+            return False
+    return True
+
+
+def _export_pull_sheet(base_dir, base_name, plates, groups):
+    """Write CSV and JSON pull sheet summarizing exported plates."""
+    out_dir = (base_dir or "").strip() or os.path.expanduser("~")
+    os.makedirs(out_dir, exist_ok=True)
+    slug = re.sub(r"[^\w\-]+", "_", base_name or "plates").strip("_") or "plates"
+    csv_path = os.path.join(out_dir, f"{slug}_pull_sheet.csv")
+    json_path = os.path.join(out_dir, f"{slug}_pull_sheet.json")
+    rows = []
+    for p in plates:
+        w, h = p["target"]
+        rows.append({
+            "clip_name": p.get("timeline_name") or p["name"],
+            "media_name": p["name"],
+            "file_path": p.get("file_path", ""),
+            "source_start": p["start"],
+            "source_end": p["end"],
+            "frames": p["end"] - p["start"] + 1,
+            "src_resolution": f"{p['src_res'][0]}x{p['src_res'][1]}",
+            "target_resolution": f"{w}x{h}",
+            "par": p.get("par") or "Square",
+            "fps": p.get("fps") or "",
+            "uses_merged": p.get("uses", 1),
+            "retimed": bool(p.get("is_retimed")),
+            "note": p.get("note", ""),
+        })
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        if rows:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump({"base_name": base_name, "groups": [resolution_label(*k) for k in groups],
+                   "plates": rows}, f, indent=2)
+    print(f"  pull sheet written: {csv_path}")
+    print(f"  pull sheet written: {json_path}")
+
+
 # ---------------------------------------------------------------------------
 # Workflows
 # ---------------------------------------------------------------------------
 
 def run_create(project, opts):
-    source = project.GetCurrentTimeline()
+    source = opts.get("_source_timeline") or project.GetCurrentTimeline()
     if source is None:
         print("ERROR: no timeline is open.")
-        return []
+        return {"entries": [], "failed_builds": 0, "wanted": 0}
     media_pool = project.GetMediaPool()
     plates, scope, skipped = collect_plates(
         source, mode=opts["mode"], value=opts["value"],
         allow_upscale=opts["allow_upscale"],
-        scope=opts.get("scope", "selection"))
+        scope=opts.get("scope", "selection"),
+        handles=opts.get("handles", 0),
+        include_transitions=opts.get("include_transitions", True),
+        par_mode=opts.get("par_mode", "square"),
+        track_filter=opts.get("track_filter"),
+        clip_color=opts.get("clip_color", ""),
+        flag_color=opts.get("flag_color", ""),
+    )
     print(f"Source: '{tl_name(source)}', {scope}")
     for name, why in skipped:
         print(f"  skipped '{name}': {why}")
@@ -844,84 +1286,125 @@ def run_create(project, opts):
         plates = merge_plate_ranges(plates)
     if not plates:
         print("Nothing to do: no usable plates.")
-        return []
+        return {"entries": [], "failed_builds": 0, "wanted": 0}
     groups = group_by_resolution(plates)
     base = opts["base_name"]
     for line in plan_lines(groups, base):
         print("  " + line)
-    nonsquare = sorted({p["par"] for p in plates
-                        if p["par"] and str(p["par"]).lower() not in ("square", "1", "1.0")})
-    if nonsquare:
-        print(f"  NOTE: non-square pixel aspect ({', '.join(nonsquare)}): plates are "
-              f"fitted to a square-pixel timeline, so check one render first.")
+    nonsquare = sorted({str(p["par"]) for p in plates
+                        if p.get("par_float", 1.0) != 1.0})
+    if nonsquare and opts.get("par_mode", "square") == "square":
+        print(f"  NOTE: non-square pixel aspect ({', '.join(nonsquare)}) desqueezed into square-pixel timelines.")
+    retimed_cnt = sum(1 for p in plates if p.get("is_retimed"))
+    if retimed_cnt:
+        print(f"  NOTE: {retimed_cnt} retimed/reversed clip(s) included — speed ramps that overshoot "
+              f"out-points need XML retime analysis (Generate All Clips Timeline PRO).")
+
     if opts["dry_run"]:
+        print(f"  preset: {opts['preset']}, naming: {opts['naming']}, "
+              f"export_audio: {opts['export_audio']}, policy: {opts['existing']}")
+        print(f"  target folder: {opts['target_dir'] or '(preset folder)'}")
         print("Dry run: nothing written.")
-        return []
+        return {"entries": [], "failed_builds": 0, "wanted": len(groups)}
+
+    if opts.get("export_pull_sheet"):
+        try:
+            _export_pull_sheet(opts.get("target_dir", ""), base, plates, groups)
+        except Exception as exc:
+            print(f"  WARNING: failed to write pull sheet: {exc}")
 
     fps = _call(source, "GetSetting", "timelineFrameRate") or ""
+    df = _call(source, "GetSetting", "timelineDropFrameTimecode") or "0"
+    source_uid = item_uid(source)
     existing = {}
     for tl, manifest in find_render_timelines(project):
         existing.setdefault(tl_name(tl), []).append((tl, manifest))
     all_names = {tl_name(tl) for tl in list_timelines(project)}
 
     to_queue = []
-    for (w, h), group in sorted(groups.items(), key=lambda kv: (-kv[0][1], -kv[0][0])):
-        name = render_timeline_name(base, w, h)
-        manifest = build_manifest(
-            base_name=base, width=w, height=h, mode=opts["mode"], value=opts["value"],
-            allow_upscale=opts["allow_upscale"], source_name=tl_name(source),
-            source_uid=item_uid(source), clip_count=len(group), now_iso=utc_now_iso())
-        if name in all_names:
-            prior = existing.get(name)
-            policy = opts["existing"]
-            if prior and policy == "reuse":
-                print(f"  '{name}' exists: re-using it")
-                to_queue.append(prior[0])
-                continue
-            if prior and policy == "replace":
-                print(f"  '{name}' exists: replacing it")
-                if not media_pool.DeleteTimelines([prior[0][0]]):
-                    print(f"  ERROR: could not delete '{name}'; building a new one instead")
+    failed_builds = 0
+    try:
+        for (w, h), group in sorted(groups.items(), key=lambda kv: (-kv[0][1], -kv[0][0])):
+            name = render_timeline_name(base, w, h)
+            par_out = "square"
+            if opts.get("par_mode") == "preserve" and group:
+                par_out = group[0].get("par") or "square"
+            manifest = build_manifest(
+                base_name=base, width=w, height=h, mode=opts["mode"], value=opts["value"],
+                allow_upscale=opts["allow_upscale"], source_name=tl_name(source),
+                source_uid=source_uid, clip_count=len(group), now_iso=utc_now_iso(),
+                copy_grades=opts["copy_grades"], merge=opts["merge"],
+                export_audio=opts["export_audio"], handles=opts.get("handles", 0),
+                par_mode=opts.get("par_mode", "square"), par_value=par_out,
+            )
+            if name in all_names:
+                prior = existing.get(name)
+                policy = opts["existing"]
+                if prior and policy == "reuse":
+                    if _manifest_matches_run(prior[0][1], source_uid, group, opts):
+                        print(f"  '{name}' exists and matches: re-using it")
+                        to_queue.append(prior[0])
+                        continue
+                    print(f"  '{name}' exists but is stale for current settings/clips: building a new version")
                     name = unique_name(name, all_names)
+                elif prior and policy == "replace":
+                    if prior[0][0] is source or (source_uid and item_uid(prior[0][0]) == source_uid):
+                        print(f"  WARNING: refusing to delete open source timeline '{name}'; building a new version")
+                        name = unique_name(name, all_names)
+                    else:
+                        print(f"  '{name}' exists: replacing it")
+                        if not media_pool.DeleteTimelines([prior[0][0]]):
+                            print(f"  ERROR: could not delete '{name}'; building a new one instead")
+                            name = unique_name(name, all_names)
+                else:
+                    name = unique_name(name, all_names)
+            all_names.add(name)
+            print(f"  building '{name}' ({w}x{h}, {len(group)} plate(s))")
+            tl = build_render_timeline(
+                project, media_pool, name, w, h, group, fps=fps,
+                drop_frame=df, par=par_out,
+                input_scaling=opts.get("input_scaling", "scaleToFit"),
+                copy_grades=opts["copy_grades"],
+                export_audio=opts["export_audio"], manifest=manifest,
+            )
+            if tl is not None:
+                to_queue.append((tl, manifest))
             else:
-                # Same name but not ours, or policy "new": never touch it.
-                name = unique_name(name, all_names)
-        all_names.add(name)
-        print(f"  building '{name}' ({w}x{h}, {len(group)} plate(s))")
-        tl = build_render_timeline(project, media_pool, name, w, h, group, fps=fps,
-                                   copy_grades=opts["copy_grades"], manifest=manifest)
-        if tl is not None:
-            to_queue.append((tl, manifest))
-
-    project.SetCurrentTimeline(source)
-    return to_queue
+                failed_builds += 1
+    finally:
+        _call(project, "SetCurrentTimeline", source)
+    return {"entries": to_queue, "failed_builds": failed_builds, "wanted": len(groups)}
 
 
 def run_queue(project, entries, opts):
     if not entries:
-        return []
+        return [], None
     restore = project.GetCurrentTimeline()
     jobs = []
-    print(f"Queuing {len(entries)} render timeline(s), preset "
-          f"'{opts['preset']}'")
-    for tl, manifest in entries:
-        jid = queue_timeline(project, tl, manifest, preset=opts["preset"],
-                             base_dir=opts["target_dir"], subfolders=opts["subfolders"],
-                             export_audio=opts["export_audio"],
-                             naming=opts.get("naming", "preset"))
-        if jid:
-            jobs.append(jid)
-    if restore is not None:
-        project.SetCurrentTimeline(restore)
-    print(f"{len(jobs)} of {len(entries)} job(s) added to the render queue.")
-    if jobs and opts["start_render"]:
-        # Every job is queued before anything renders; one call starts them all.
-        opts["render_started"] = bool(project.StartRendering(jobs, False))
-        if opts["render_started"]:
-            print(f"Rendering started: {len(jobs)} job(s).")
-        else:
-            print("ERROR: Resolve did not start rendering.")
-    return jobs
+    render_started = None
+    print(f"Queuing {len(entries)} render timeline(s), preset '{opts['preset']}'")
+    try:
+        for tl, manifest in entries:
+            jid = queue_timeline(
+                project, tl, manifest, preset=opts["preset"],
+                base_dir=opts["target_dir"], subfolders=opts["subfolders"],
+                export_audio=opts["export_audio"],
+                naming=opts.get("naming", "preset"),
+                disable_burnin=opts.get("disable_burnin", False),
+            )
+            if jid:
+                jobs.append(jid)
+        print(f"{len(jobs)} of {len(entries)} job(s) added to the render queue.")
+        if jobs and opts["start_render"]:
+            render_started = bool(project.StartRendering(jobs, False))
+            if render_started:
+                print(f"Rendering started: {len(jobs)} job(s).")
+            else:
+                print("ERROR: Resolve did not start rendering.")
+    finally:
+        if restore is not None:
+            _call(project, "SetCurrentTimeline", restore)
+    return jobs, render_started
 
 
 # ---------------------------------------------------------------------------
@@ -929,7 +1412,6 @@ def run_queue(project, entries, opts):
 # ---------------------------------------------------------------------------
 
 def build_and_show_ui(project):
-    """Show the dialog. Returns options (with "action") or None if cancelled."""
     ui = fu.UIManager  # noqa: F821
     disp = bmd.UIDispatcher(ui)  # noqa: F821
     prefs = load_prefs()
@@ -942,63 +1424,67 @@ def build_and_show_ui(project):
     win = disp.AddWindow({
         "ID": "RSPWin",
         "WindowTitle": f"{TOOL_NAME} {TOOL_VERSION}",
-        "Geometry": [120, 120, 680, 720],
-        "Spacing": 8,
+        "Geometry": [100, 90, 740, 820],
+        "Spacing": 6,
     }, [
         ui.VGroup({"ID": "root"}, [
             ui.HGroup({"Weight": 0}, [
-                ui.Label({"Text": "Mode:", "Weight": 0, "MinimumSize": [110, 0]}),
+                ui.Label({"Text": "Mode:", "Weight": 0, "MinimumSize": [120, 0]}),
                 ui.ComboBox({"ID": "action"}),
             ]),
             ui.Label({"ID": "scopeLabel", "Text": "", "Weight": 0, "WordWrap": True}),
             # --- create ---
             ui.HGroup({"ID": "rowBase", "Weight": 0}, [
-                ui.Label({"Text": "Base name:", "Weight": 0, "MinimumSize": [110, 0]}),
+                ui.Label({"Text": "Base name:", "Weight": 0, "MinimumSize": [120, 0]}),
                 ui.LineEdit({"ID": "baseName", "Text": f"{source_name}_plates"}),
             ]),
             ui.HGroup({"ID": "rowScope", "Weight": 0}, [
-                ui.Label({"Text": "Clips:", "Weight": 0, "MinimumSize": [110, 0]}),
-                ui.ComboBox({"ID": "scope",
-                             "ToolTip": "Resolve keeps a selection around after "
-                                        "edits, so check the count above.\n"
-                                        "In and Out: every enabled clip touching "
-                                        "the marked range, whole."}),
+                ui.Label({"Text": "Clips:", "Weight": 0, "MinimumSize": [120, 0]}),
+                ui.ComboBox({"ID": "scope"}),
+            ]),
+            ui.HGroup({"ID": "rowFilters", "Weight": 0}, [
+                ui.Label({"Text": "Track / Color / Flag:", "Weight": 0, "MinimumSize": [120, 0]}),
+                ui.LineEdit({"ID": "trackFilter", "Text": str(prefs.get("track_filter") or ""),
+                             "PlaceholderText": "Tracks (e.g. 1,2 or blank=all)", "MaximumSize": [180, 1000]}),
+                ui.ComboBox({"ID": "clipColor"}),
+                ui.ComboBox({"ID": "flagColor"}),
             ]),
             ui.HGroup({"ID": "rowRule", "Weight": 0}, [
-                ui.Label({"Text": "Rule:", "Weight": 0, "MinimumSize": [110, 0]}),
+                ui.Label({"Text": "Rule:", "Weight": 0, "MinimumSize": [120, 0]}),
                 ui.ComboBox({"ID": "mode"}),
-                ui.LineEdit({"ID": "value", "Text": "",
-                             "MaximumSize": [120, 1000],
-                             "ToolTip": "Pixels for height/width; 0.5 or 50% for a "
-                                        "factor (above 1 only with upscaling)"}),
+                ui.LineEdit({"ID": "value", "Text": "", "MaximumSize": [130, 1000]}),
             ]),
             ui.HGroup({"ID": "rowSlider", "Weight": 0}, [
-                ui.Label({"Text": "Factor:", "Weight": 0, "MinimumSize": [110, 0]}),
-                ui.Label({"Text": "0", "Weight": 0}),
+                ui.Label({"Text": "Factor:", "Weight": 0, "MinimumSize": [120, 0]}),
+                ui.Label({"Text": "0.01", "Weight": 0}),
                 ui.Slider({"ID": "factorSlider", "Orientation": "Horizontal",
                            "Minimum": 1, "Maximum": SLIDER_STEPS,
-                           "Value": SLIDER_STEPS // 2, "PageStep": 10,
-                           "ToolTip": "Drag to set the factor, or type it in the "
-                                      "field above"}),
+                           "Value": SLIDER_STEPS // 2, "PageStep": 10}),
                 ui.Label({"Text": "1.0", "Weight": 0}),
+            ]),
+            ui.HGroup({"ID": "rowHandles", "Weight": 0}, [
+                ui.Label({"Text": "Handles (frames):", "Weight": 0, "MinimumSize": [120, 0]}),
+                ui.SpinBox({"ID": "handles", "Minimum": 0, "Maximum": 500,
+                            "Value": max(0, int(prefs.get("handles", 0) or 0)), "MaximumSize": [90, 1000]}),
+                ui.CheckBox({"ID": "includeTransitions", "Text": "Include transition handles",
+                             "Checked": bool(prefs.get("include_transitions", True))}),
+                ui.HGap(0, 1),
+            ]),
+            ui.HGroup({"ID": "rowPar", "Weight": 0}, [
+                ui.Label({"Text": "PAR & Scaling:", "Weight": 0, "MinimumSize": [120, 0]}),
+                ui.ComboBox({"ID": "parMode"}),
+                ui.ComboBox({"ID": "inputScaling"}),
             ]),
             ui.HGroup({"ID": "rowChecks", "Weight": 0}, [
                 ui.CheckBox({"ID": "allowUpscale", "Text": "Allow upscaling",
-                             "Checked": bool(prefs.get("allow_upscale", False)),
-                             "ToolTip": "Off: a plate already smaller than the target "
-                                        "renders at its native size."}),
+                             "Checked": bool(prefs.get("allow_upscale", False))}),
                 ui.CheckBox({"ID": "copyGrades", "Text": "Copy grades",
-                             "Checked": bool(prefs.get("copy_grades", False)),
-                             "ToolTip": "Copy each clip's grade onto its plate. Off: "
-                                        "plates are ungraded (colour management "
-                                        "still applies)."}),
+                             "Checked": bool(prefs.get("copy_grades", False))}),
                 ui.CheckBox({"ID": "merge", "Text": "Merge overlapping uses",
-                             "Checked": bool(prefs.get("merge", True)),
-                             "ToolTip": "One plate for uses of the same source whose "
-                                        "ranges overlap or touch."}),
+                             "Checked": bool(prefs.get("merge", True))}),
             ]),
             ui.HGroup({"ID": "rowExisting", "Weight": 0}, [
-                ui.Label({"Text": "If it exists:", "Weight": 0, "MinimumSize": [110, 0]}),
+                ui.Label({"Text": "If it exists:", "Weight": 0, "MinimumSize": [120, 0]}),
                 ui.ComboBox({"ID": "existing"}),
             ]),
             # --- list ---
@@ -1011,35 +1497,35 @@ def build_and_show_ui(project):
             ]),
             # --- shared ---
             ui.HGroup({"Weight": 0}, [
-                ui.Label({"Text": "Render preset:", "Weight": 0, "MinimumSize": [110, 0]}),
+                ui.Label({"Text": "Render preset:", "Weight": 0, "MinimumSize": [120, 0]}),
                 ui.ComboBox({"ID": "preset"}),
             ]),
             ui.HGroup({"Weight": 0}, [
-                ui.Label({"Text": "File names:", "Weight": 0, "MinimumSize": [110, 0]}),
-                ui.ComboBox({"ID": "naming",
-                             "ToolTip": "Source and Clip name replace the preset's "
-                                        "custom name; its suffix and subfolder "
-                                        "still apply. A clip name usually ends in "
-                                        "the file's extension unless the clip was "
-                                        "renamed."}),
+                ui.Label({"Text": "File names:", "Weight": 0, "MinimumSize": [120, 0]}),
+                ui.ComboBox({"ID": "naming"}),
             ]),
             ui.HGroup({"Weight": 0}, [
-                ui.Label({"Text": "Target folder:", "Weight": 0, "MinimumSize": [110, 0]}),
-                ui.LineEdit({"ID": "targetDir", "Text": prefs.get("target_dir", ""),
+                ui.Label({"Text": "Target folder:", "Weight": 0, "MinimumSize": [120, 0]}),
+                ui.LineEdit({"ID": "targetDir", "Text": str(prefs.get("target_dir") or ""),
                              "PlaceholderText": "empty = the preset's folder"}),
-                ui.Button({"ID": "browse", "Text": "...", "Weight": 0,
-                           "MaximumSize": [40, 1000]}),
+                ui.Button({"ID": "browse", "Text": "...", "Weight": 0, "MaximumSize": [40, 1000]}),
             ]),
             ui.HGroup({"Weight": 0}, [
-                ui.CheckBox({"ID": "subfolders", "Text": "Subfolder per resolution",
+                ui.CheckBox({"ID": "subfolders", "Text": "Subfolder per res",
                              "Checked": bool(prefs.get("subfolders", True))}),
                 ui.CheckBox({"ID": "exportAudio", "Text": "Export audio",
                              "Checked": bool(prefs.get("export_audio", False))}),
+                ui.CheckBox({"ID": "disableBurnin", "Text": "No Data Burn-In",
+                             "Checked": bool(prefs.get("disable_burnin", False))}),
+                ui.CheckBox({"ID": "exportPullSheet", "Text": "Pull sheet (CSV/JSON)",
+                             "Checked": bool(prefs.get("export_pull_sheet", False))}),
+            ]),
+            ui.HGroup({"Weight": 0}, [
+                ui.CheckBox({"ID": "buildOnly", "Text": "Build timelines only (don't queue)",
+                             "Checked": bool(prefs.get("build_only", False))}),
                 ui.CheckBox({"ID": "startRender", "Text": "Start rendering",
                              "Checked": bool(prefs.get("start_render", False))}),
-                ui.CheckBox({"ID": "dryRun", "Text": "Dry run",
-                             "Checked": False,
-                             "ToolTip": "Print the plan to the console, change nothing."}),
+                ui.CheckBox({"ID": "dryRun", "Text": "Dry run", "Checked": False}),
             ]),
             ui.HGroup({"Weight": 0}, [
                 ui.HGap(0, 1),
@@ -1062,6 +1548,22 @@ def build_and_show_ui(project):
         items["mode"].AddItem(MODE_LABELS[m])
     if prefs.get("mode") in MODES:
         items["mode"].CurrentIndex = MODES.index(prefs["mode"])
+    for pm in PAR_MODES:
+        items["parMode"].AddItem(PAR_MODE_LABELS[pm])
+    if prefs.get("par_mode") in PAR_MODES:
+        items["parMode"].CurrentIndex = PAR_MODES.index(prefs["par_mode"])
+    for isc in INPUT_SCALING_MODES:
+        items["inputScaling"].AddItem(INPUT_SCALING_LABELS[isc])
+    if prefs.get("input_scaling") in INPUT_SCALING_MODES:
+        items["inputScaling"].CurrentIndex = INPUT_SCALING_MODES.index(prefs["input_scaling"])
+
+    items["clipColor"].AddItem("Any Clip Color")
+    for cc in RESOLVE_COLORS[1:]:
+        items["clipColor"].AddItem(cc)
+    items["flagColor"].AddItem("Any Flag Color")
+    for fc in RESOLVE_FLAG_COLORS[1:]:
+        items["flagColor"].AddItem(fc)
+
     values = initial_values(prefs.get("values"))
     rule = {"mode": MODES[items["mode"].CurrentIndex], "syncing": False}
     for p in EXISTING_POLICIES:
@@ -1078,7 +1580,25 @@ def build_and_show_ui(project):
         items["preset"].CurrentIndex = presets.index(prefs["preset"])
 
     tree = items["tree"]
-    state = {"result": None, "rows": {}}
+    state = {
+        "result": None,
+        "rows": {},
+        "source": source,
+        "source_name": source_name,
+        "found": found,
+        "raw_cache": None,
+        "taken_names": {tl_name(tl) for tl in list_timelines(project)},
+    }
+
+    def _parse_track_filter():
+        txt = (items["trackFilter"].Text or "").strip()
+        if not txt:
+            return None
+        out = set()
+        for tok in re.split(r"[,\s]+", txt):
+            if tok.isdigit():
+                out.add(int(tok))
+        return out or None
 
     def is_resubmit():
         return items["action"].CurrentIndex == 1
@@ -1107,20 +1627,16 @@ def build_and_show_ui(project):
     def sync_slider_from_text():
         try:
             factor = parse_scale_value("factor", items["value"].Text)
+            target_pos = factor_to_slider(factor)
         except ValueError:
             return
         rule["syncing"] = True
-        items["factorSlider"].Value = factor_to_slider(factor)
-        rule["syncing"] = False
+        try:
+            items["factorSlider"].Value = target_pos
+        finally:
+            rule["syncing"] = False
 
     def relayout():
-        """Lay the window out again after showing or hiding rows.
-
-        UIManager does not do this itself: a row that was hidden comes back
-        with its widgets at 0,0 (the slider sat in the window's top-left
-        corner) until the window is resized. Measured on 21.2.0.6: the slider
-        reads back at x=0 after un-hiding and in its place after RecalcLayout.
-        """
         recalc = getattr(win, "RecalcLayout", None)
         if callable(recalc):
             try:
@@ -1129,42 +1645,53 @@ def build_and_show_ui(project):
                 pass
 
     def show_rule():
-        """Put the current rule's value in the field; slider only for factor."""
         mode = rule["mode"]
         rule["syncing"] = True
-        items["value"].Text = values[mode]
-        rule["syncing"] = False
+        try:
+            items["value"].Text = values[mode]
+        finally:
+            rule["syncing"] = False
         items["rowSlider"].Hidden = is_resubmit() or mode != "factor"
         relayout()
         if mode == "factor":
             sync_slider_from_text()
 
-    def on_mode_changed(ev):
-        values[rule["mode"]] = items["value"].Text.strip() or values[rule["mode"]]
-        rule["mode"] = MODES[items["mode"].CurrentIndex]
-        show_rule()
-        fill_preview()
-
-    def on_slider(ev):
-        if rule["syncing"] or rule["mode"] != "factor":
+    def refresh_source_cache(rescan_timelines=True):
+        src = project.GetCurrentTimeline()
+        prev_name = state["source_name"]
+        state["source"] = src
+        state["source_name"] = tl_name(src) if src is not None else ""
+        if rescan_timelines:
+            state["taken_names"] = {tl_name(tl) for tl in list_timelines(project)}
+        if not items["baseName"].Text.strip() or items["baseName"].Text == f"{prev_name}_plates":
+            items["baseName"].Text = f"{state['source_name']}_plates" if state["source_name"] else "Plates"
+        if src is None:
+            state["raw_cache"] = None
             return
-        rule["syncing"] = True
-        items["value"].Text = slider_to_factor_text(items["factorSlider"].Value)
-        rule["syncing"] = False
-        values["factor"] = items["value"].Text
-        fill_preview()
+        scope = SCOPES[items["scope"].CurrentIndex]
+        cc_idx = items["clipColor"].CurrentIndex
+        fc_idx = items["flagColor"].CurrentIndex
+        cc = RESOLVE_COLORS[cc_idx] if cc_idx > 0 else ""
+        fc = RESOLVE_FLAG_COLORS[fc_idx] if fc_idx > 0 else ""
+        tf = _parse_track_filter()
+        inc_tr = bool(items["includeTransitions"].Checked)
+        raw_fps = _call(src, "GetSetting", "timelineFrameRate")
+        m = re.match(r"(\d+(?:\.\d+)?)", str(raw_fps or ""))
+        tl_fps = float(m.group(1)) if m else None
+        records, scope_lbl, skipped, _, _ = _collect_raw_clips(
+            src, scope=scope, track_filter=tf, clip_color=cc, flag_color=fc,
+            include_transitions=inc_tr,
+        )
+        for name, why in skipped:
+            print(f"  skipped '{name}': {why}")
+        state["raw_cache"] = (records, scope_lbl, skipped, tl_fps)
 
-    def on_value_edited(ev):
-        if rule["syncing"]:
-            return
-        values[rule["mode"]] = items["value"].Text.strip()
-        if rule["mode"] == "factor":
-            sync_slider_from_text()
-
-    def fill_preview():
-        set_header(["Render timeline", "Plates", "Notes"], [330, 60, 230])
+    def fill_preview(rescan=False):
+        if rescan or state["raw_cache"] is None:
+            refresh_source_cache(rescan_timelines=rescan)
+        set_header(["Render timeline", "Plates", "Notes"], [330, 60, 290])
         state["rows"] = {}
-        if source is None:
+        if state["source"] is None or state["raw_cache"] is None:
             items["scopeLabel"].Text = "No timeline is open."
             return
         try:
@@ -1172,15 +1699,20 @@ def build_and_show_ui(project):
         except ValueError as exc:
             items["scopeLabel"].Text = f"Rule: {exc}"
             return
-        plates, scope, skipped = collect_plates(
-            source, mode=mode, value=value,
-            allow_upscale=items["allowUpscale"].Checked,
-            scope=SCOPES[items["scope"].CurrentIndex])
+        records, scope_lbl, skipped, tl_fps = state["raw_cache"]
+        par_mode = PAR_MODES[items["parMode"].CurrentIndex]
+        plates = _apply_rule_to_records(
+            records, mode=mode, value=value,
+            allow_upscale=bool(items["allowUpscale"].Checked),
+            handles=int(items["handles"].Value),
+            par_mode=par_mode, tl_fps=tl_fps,
+        )
         if items["merge"].Checked:
             plates = merge_plate_ranges(plates)
         groups = group_by_resolution(plates)
         base = items["baseName"].Text
-        taken = {tl_name(tl) for tl in list_timelines(project)}
+        taken = state["taken_names"]
+        managed_names = {tl_name(tl) for tl, _ in state["found"]}
         for (w, h), group in sorted(groups.items(), key=lambda kv: (-kv[0][1], -kv[0][0])):
             name = render_timeline_name(base, w, h)
             notes = []
@@ -1188,49 +1720,105 @@ def build_and_show_ui(project):
             if native:
                 notes.append(f"{native} kept native")
             if name in taken:
-                notes.append("exists")
+                notes.append("managed exists" if name in managed_names else "unmanaged exists -> _vN")
             add_row([name, len(group), ", ".join(notes)])
-        text = f"Source '{source_name}': {scope} -> {len(groups)} render timeline(s)"
+        text = f"Source '{state['source_name']}': {scope_lbl} -> {len(groups)} render timeline(s)"
+        nonsq = sorted({str(p["par"]) for p in plates if p.get("par_float", 1.0) != 1.0})
+        if nonsq:
+            text += f" | Non-square PAR: {', '.join(nonsq)}"
         if skipped:
-            text += f"; {len(skipped)} skipped (see console)"
+            text += f" | {len(skipped)} skipped (see console)"
         items["scopeLabel"].Text = text
 
-    def fill_found():
+    def fill_found(rescan=False):
+        if rescan:
+            state["found"] = find_render_timelines(project)
         set_header(["Render timeline", "Res", "Plates", "Source", "Last queued"],
-                   [230, 80, 50, 140, 130])
+                   [240, 90, 60, 150, 150])
         state["rows"] = {}
-        for idx, (tl, manifest) in enumerate(found):
+        for idx, (tl, manifest) in enumerate(state["found"]):
             w, h = manifest["resolution"]
             row = add_row([tl_name(tl), f"{w}x{h}", manifest.get("clip_count", "?"),
                            (manifest.get("source_timeline") or {}).get("name", "?"),
                            (manifest.get("last_queued_utc") or "never").replace("T", " ")])
             state["rows"][idx] = row
-        items["scopeLabel"].Text = (f"{len(found)} render timeline(s) found in this "
-                                    f"project. Select the ones to queue again.")
+        items["scopeLabel"].Text = (
+            f"{len(state['found'])} render timeline(s) found. Select the ones to queue again.")
 
     def refresh_mode(ev=None):
         resub = is_resubmit()
-        for wid in ("rowBase", "rowScope", "rowRule", "rowChecks", "rowExisting"):
+        for wid in ("rowBase", "rowScope", "rowFilters", "rowRule", "rowHandles",
+                    "rowPar", "rowChecks", "rowExisting"):
             items[wid].Hidden = resub
         items["rowSlider"].Hidden = resub or rule["mode"] != "factor"
-        items["refresh"].Hidden = resub
         items["selectAll"].Hidden = not resub
+        items["buildOnly"].Enabled = not resub
         relayout()
-        items["go"].Text = "Queue selected" if resub else "Create && Queue"
+        items["go"].Text = "Queue selected" if resub else (
+            "Build timelines" if items["buildOnly"].Checked else "Create && Queue")
         if resub:
-            fill_found()
+            fill_found(rescan=True)
         else:
-            fill_preview()
+            fill_preview(rescan=True)
+
+    def on_mode_changed(ev):
+        cur_txt = items["value"].Text.strip()
+        if cur_txt:
+            try:
+                parse_scale_value(rule["mode"], cur_txt)
+                values[rule["mode"]] = cur_txt
+            except ValueError:
+                pass
+        rule["mode"] = MODES[items["mode"].CurrentIndex]
+        show_rule()
+        fill_preview(rescan=False)
+
+    def on_slider(ev):
+        if rule["syncing"] or rule["mode"] != "factor":
+            return
+        pos = items["factorSlider"].Value
+        # Avoid overwriting user-typed fine values like 1.5 or 0.125 if slider already matches
+        try:
+            cur_val = parse_scale_value("factor", items["value"].Text)
+            if factor_to_slider(cur_val) == pos:
+                return
+        except ValueError:
+            pass
+        rule["syncing"] = True
+        try:
+            items["value"].Text = slider_to_factor_text(pos)
+            values["factor"] = items["value"].Text
+        finally:
+            rule["syncing"] = False
+        fill_preview(rescan=False)
+
+    def on_value_edited(ev):
+        if rule["syncing"]:
+            return
+        txt = items["value"].Text.strip()
+        try:
+            parse_scale_value(rule["mode"], txt)
+            values[rule["mode"]] = txt
+        except ValueError:
+            pass
+        if rule["mode"] == "factor":
+            sync_slider_from_text()
 
     def on_select_all(ev):
         for row in state["rows"].values():
             row.Selected = True
 
     def on_browse(ev):
-        start = items["targetDir"].Text or ""
+        start = (items["targetDir"].Text or "").strip()
         path = fu.RequestDir(start) if start else fu.RequestDir()  # noqa: F821
         if path:
             items["targetDir"].Text = str(path)
+
+    def on_build_only_clicked(ev):
+        if not is_resubmit():
+            bo = bool(items["buildOnly"].Checked)
+            items["startRender"].Enabled = not bo
+            items["go"].Text = "Build timelines" if bo else "Create && Queue"
 
     def collect_common():
         return {
@@ -1238,15 +1826,18 @@ def build_and_show_ui(project):
             "target_dir": items["targetDir"].Text.strip(),
             "subfolders": bool(items["subfolders"].Checked),
             "export_audio": bool(items["exportAudio"].Checked),
+            "disable_burnin": bool(items["disableBurnin"].Checked),
+            "export_pull_sheet": bool(items["exportPullSheet"].Checked),
             "naming": FILE_NAMINGS[items["naming"].CurrentIndex],
-            "start_render": bool(items["startRender"].Checked),
+            "build_only": bool(items["buildOnly"].Checked) if not is_resubmit() else False,
+            "start_render": bool(items["startRender"].Checked) and not (bool(items["buildOnly"].Checked) and not is_resubmit()),
             "dry_run": bool(items["dryRun"].Checked),
         }
 
     def on_go(ev):
         opts = collect_common()
         if is_resubmit():
-            chosen = [found[idx] for idx, row in state["rows"].items() if row.Selected]
+            chosen = [state["found"][idx] for idx, row in state["rows"].items() if row.Selected]
             if not chosen:
                 items["scopeLabel"].Text = "Select at least one render timeline."
                 return
@@ -1257,13 +1848,24 @@ def build_and_show_ui(project):
             except ValueError as exc:
                 items["scopeLabel"].Text = f"Rule: {exc}"
                 return
-            if source is None:
+            if state["source"] is None:
                 items["scopeLabel"].Text = "Open the timeline to take plates from first."
                 return
+            cc_idx = items["clipColor"].CurrentIndex
+            fc_idx = items["flagColor"].CurrentIndex
             opts.update({
                 "action": "create",
-                "base_name": items["baseName"].Text.strip() or f"{source_name}_plates",
+                "_source_timeline": state["source"],
+                "base_name": items["baseName"].Text.strip() or f"{state['source_name']}_plates",
                 "mode": mode, "value": value,
+                "handles": int(items["handles"].Value),
+                "include_transitions": bool(items["includeTransitions"].Checked),
+                "par_mode": PAR_MODES[items["parMode"].CurrentIndex],
+                "input_scaling": INPUT_SCALING_MODES[items["inputScaling"].CurrentIndex],
+                "track_filter_text": items["trackFilter"].Text.strip(),
+                "track_filter": _parse_track_filter(),
+                "clip_color": RESOLVE_COLORS[cc_idx] if cc_idx > 0 else "",
+                "flag_color": RESOLVE_FLAG_COLORS[fc_idx] if fc_idx > 0 else "",
                 "allow_upscale": bool(items["allowUpscale"].Checked),
                 "copy_grades": bool(items["copyGrades"].Checked),
                 "merge": bool(items["merge"].Checked),
@@ -1280,33 +1882,44 @@ def build_and_show_ui(project):
     win.On.cancel.Clicked = on_cancel
     win.On.go.Clicked = on_go
     win.On.action.CurrentIndexChanged = refresh_mode
-    win.On.refresh.Clicked = lambda ev: fill_preview()
+    win.On.refresh.Clicked = lambda ev: (fill_found(rescan=True) if is_resubmit() else fill_preview(rescan=True))
     win.On.mode.CurrentIndexChanged = on_mode_changed
     win.On.factorSlider.ValueChanged = on_slider
     win.On.value.TextChanged = on_value_edited
-    win.On.value.EditingFinished = lambda ev: fill_preview()
-    win.On.allowUpscale.Clicked = lambda ev: fill_preview()
-    win.On.merge.Clicked = lambda ev: fill_preview()
-    win.On.scope.CurrentIndexChanged = lambda ev: fill_preview()
+    win.On.value.EditingFinished = lambda ev: fill_preview(rescan=False)
+    win.On.baseName.EditingFinished = lambda ev: fill_preview(rescan=False)
+    win.On.existing.CurrentIndexChanged = lambda ev: fill_preview(rescan=False)
+    win.On.parMode.CurrentIndexChanged = lambda ev: fill_preview(rescan=False)
+    win.On.handles.ValueChanged = lambda ev: fill_preview(rescan=False)
+    win.On.allowUpscale.Clicked = lambda ev: fill_preview(rescan=False)
+    win.On.merge.Clicked = lambda ev: fill_preview(rescan=False)
+    win.On.scope.CurrentIndexChanged = lambda ev: fill_preview(rescan=True)
+    win.On.includeTransitions.Clicked = lambda ev: fill_preview(rescan=True)
+    win.On.trackFilter.EditingFinished = lambda ev: fill_preview(rescan=True)
+    win.On.clipColor.CurrentIndexChanged = lambda ev: fill_preview(rescan=True)
+    win.On.flagColor.CurrentIndexChanged = lambda ev: fill_preview(rescan=True)
+    win.On.buildOnly.Clicked = on_build_only_clicked
     win.On.selectAll.Clicked = on_select_all
     win.On.browse.Clicked = on_browse
 
     show_rule()
+    on_build_only_clicked(None)
     refresh_mode()
     win.Show()
     disp.RunLoop()
     win.Hide()
 
     result = state["result"]
-    if result is not None:
+    if result is not None and not result.get("dry_run"):
         prefs.update({k: result[k] for k in (
             "preset", "target_dir", "subfolders", "export_audio", "start_render",
-            "naming")})
+            "naming", "disable_burnin", "export_pull_sheet", "build_only")})
         prefs["action"] = result["action"]
         if result["action"] == "create":
             prefs.update({k: result[k] for k in (
                 "mode", "allow_upscale", "copy_grades", "merge", "existing",
-                "scope")})
+                "scope", "handles", "include_transitions", "par_mode", "input_scaling")})
+            prefs["track_filter"] = result.get("track_filter_text", "")
             values[result["mode"]] = str(result["value"])
             prefs["values"] = values
             prefs.pop("value", None)
@@ -1314,25 +1927,7 @@ def build_and_show_ui(project):
     return result
 
 
-def summary_headline(action, built, queued, wanted, rendering, dry_run):
-    """One line saying what a run did, for the summary window."""
-    if dry_run:
-        return "Dry run: nothing was changed. The plan is below."
-    parts = []
-    if action == "create":
-        parts.append(f"Built or re-used {built} render timeline(s)")
-    parts.append(f"queued {queued} of {wanted} job(s)")
-    if rendering is True:
-        parts.append("rendering started")
-    elif rendering is False:
-        parts.append("rendering did NOT start")
-    text = ", ".join(parts)
-    return text[0].upper() + text[1:] + "."
-
-
 class _Tee(io.TextIOBase):
-    """Copies everything printed during a run, so the summary can show it."""
-
     def __init__(self, target):
         self.target, self.parts = target, []
 
@@ -1351,10 +1946,9 @@ class _Tee(io.TextIOBase):
 
 
 def show_summary(headline, log_text):
-    """A window with the outcome and the run's log. The console is easy to
-    miss, and a run that did less than expected should say so on screen."""
     ui = fu.UIManager  # noqa: F821
     disp = bmd.UIDispatcher(ui)  # noqa: F821
+    mono_family = "Consolas" if platform.system() == "Windows" else ("Menlo" if platform.system() == "Darwin" else "Monospace")
     win = disp.AddWindow({
         "ID": "RSPSummary",
         "WindowTitle": f"{TOOL_NAME} - done",
@@ -1363,8 +1957,8 @@ def show_summary(headline, log_text):
         ui.VGroup({}, [
             ui.Label({"ID": "headline", "Text": headline, "Weight": 0,
                       "WordWrap": True, "StyleSheet": "font-weight: bold;"}),
-            ui.TextEdit({"ID": "log", "ReadOnly": True, "Text": log_text,
-                         "Font": ui.Font({"Family": "Consolas", "PixelSize": 12})}),
+            ui.TextEdit({"ID": "log", "ReadOnly": True, "PlainText": log_text,
+                         "Font": ui.Font({"Family": mono_family, "PixelSize": 12})}),
             ui.HGroup({"Weight": 0}, [
                 ui.HGap(0, 1),
                 ui.Button({"ID": "ok", "Text": "OK", "Default": True}),
@@ -1385,26 +1979,45 @@ def show_summary(headline, log_text):
 def run(project, opts):
     """Carry out what the dialog asked for. Returns the summary headline."""
     print(f"=== {TOOL_NAME} {TOOL_VERSION} ===")
+    failed_builds = 0
     if opts["action"] == "create":
-        entries = run_create(project, opts)
+        create_res = run_create(project, opts)
+        entries = create_res["entries"]
+        failed_builds = create_res["failed_builds"]
+        wanted = create_res["wanted"]
     else:
         entries = opts["entries"]
+        wanted = len(entries)
         if opts["dry_run"]:
             for tl, manifest in entries:
                 w, h = manifest["resolution"]
                 where = (target_dir_for(opts["target_dir"], w, h, opts["subfolders"])
                          or "the preset's folder")
                 print(f"  would queue '{tl_name(tl)}' at {w}x{h} -> {where}")
-    jobs = []
+
+    if opts.get("build_only") and not opts["dry_run"]:
+        return summary_headline("create", len(entries), 0, 0, None, False, failed_builds=failed_builds)
+
+    jobs, rendering = ([], None)
     if not opts["dry_run"]:
-        jobs = run_queue(project, entries, opts)
-    rendering = opts.get("render_started") if opts.get("start_render") else None
-    return summary_headline(opts["action"], len(entries), len(jobs), len(entries),
-                            rendering, opts["dry_run"])
+        jobs, rendering = run_queue(project, entries, opts)
+        if not opts.get("start_render"):
+            rendering = None
+    return summary_headline(
+        opts["action"], len(entries), len(jobs),
+        wanted if opts["action"] == "create" else len(entries),
+        rendering, opts["dry_run"], failed_builds=failed_builds,
+    )
 
 
 def main():
-    project = resolve.GetProjectManager().GetCurrentProject()  # noqa: F821
+    res = _get_resolve()
+    if res is None:
+        print("ERROR: unable to connect to DaVinci Resolve.")
+        return
+    globals()["resolve"] = res
+    pm = res.GetProjectManager()
+    project = pm.GetCurrentProject() if pm else None
     if project is None:
         print("ERROR: no project is open.")
         return
@@ -1416,7 +2029,7 @@ def main():
     old_stdout, sys.stdout = sys.stdout, tee
     try:
         headline = run(project, opts)
-    except Exception as exc:  # show it rather than leave the user guessing
+    except Exception as exc:
         import traceback
         traceback.print_exc(file=tee)
         headline = f"Stopped by an error: {exc}"

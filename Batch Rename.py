@@ -20,7 +20,7 @@
 #
 """
 Batch Rename
-Version: 2.0
+Version: 2.1
 
 A comprehensive batch renaming utility for DaVinci Resolve.
 
@@ -32,22 +32,24 @@ Two tabs rename two different things:
     and two uses of the same source can carry different names.
 
 Features:
-  - Search & Replace (plain text or regex)
-  - Add Prefix / Suffix (with date/time and timeline tokens)
-  - Numbering: template, placement, padding, increment, start number or
-    "continue after the highest existing number"
-  - Change Case, Clean Name (strip extension / sequence range)
+  - Search & Replace (plain text or regex, token escaping in regex mode)
+  - Add Prefix / Suffix (with optional "Insert before extension" + conform tokens)
+  - Numbering: template, placement (with optional "Before extension"), padding,
+    increment, start number or "continue after the highest existing number"
+  - Change Case, Clean Name (strip extension / sequence range / sanitize unsafe chars)
   - Remove N characters from start, end, or specific position
-  - A rename that would leave a blank name is skipped
-  - Pipeline of composable, reorderable operations
-  - Live preview with collision detection
-  - Filters: clip type, clip color, flag, markers; timeline tracks and selection
+  - A rename that would leave a blank name is skipped and flagged
+  - Pipeline of composable, drag-reorderable operations
+  - Live preview with collision detection, unsafe-char warnings, and changed-only filter
+  - Filters: clip type, clip color, flag, markers; timeline tracks (incl. audio),
+    skip non-media/disabled/locked tracks, and selection
   - Restore timeline clip names from their Media Pool clip
-  - Undo history and saveable presets
+  - Undo history (with Ctrl+Z) and saveable/exportable JSON presets
 """
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import sys
@@ -62,9 +64,10 @@ from PySide6.QtWidgets import (
     QComboBox, QSpinBox, QCheckBox, QPushButton, QTreeWidget,
     QTreeWidgetItem, QListWidget, QListWidgetItem, QWidget, QGroupBox,
     QSplitter, QSizePolicy, QAbstractItemView, QTabWidget, QGridLayout,
+    QFileDialog, QScrollArea,
 )
-from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap, QPen
+from PySide6.QtCore import Qt, Signal, QTimer, QEventLoop
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap, QPen
 
 
 # ---------------------------------------------------------------------------
@@ -72,7 +75,7 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap, QPen
 # ---------------------------------------------------------------------------
 
 PREFS_KEY = "ResolveConformTools.BatchRename"
-SCRIPT_VERSION = "2.0"
+SCRIPT_VERSION = "2.1"
 MAX_UNDO = 20
 
 TAB_MEDIA_POOL = "media_pool"
@@ -89,9 +92,11 @@ DATETIME_TOKENS = {
     "{second}": lambda dt: dt.strftime("%S"),
 }
 
-# Tokens that only have a value for timeline clips.
-TIMELINE_TOKENS = ["{source}", "{track}", "{timeline}"]
+# Tokens that depend on clip / timeline metadata.
+TIMELINE_TOKENS = ["{source}", "{source_raw}", "{track}", "{track_name}", "{timeline}", "{tc}"]
+METADATA_TOKENS = ["{reel}", "{bin}", "{scene}", "{shot}", "{take}", "{ext}"]
 NUMBER_TOKEN = "{n}"
+ALL_KNOWN_TOKENS = [NUMBER_TOKEN] + list(DATETIME_TOKENS) + TIMELINE_TOKENS + METADATA_TOKENS
 
 # Media pool clip types returned by GetClipProperty("Type").
 # Each entry: checkbox ID -> (label, set of type strings to match).
@@ -106,15 +111,6 @@ CLIP_TYPE_FILTERS = [
     ("FilterFusion",    "Fusion Comp",    {"Fusion Composition", "Fusion Comp"}),
     ("FilterGenerator", "Generator",      {"Generator"}),
 ]
-
-# All filter checkbox IDs including the "Other" catch-all
-ALL_FILTER_IDS = [cb_id for cb_id, _, _ in CLIP_TYPE_FILTERS] + ["FilterOther"]
-
-# Flat set of every type string we explicitly handle — anything not in here
-# is considered "Other".
-_KNOWN_TYPES = set()
-for _, _, type_set in CLIP_TYPE_FILTERS:
-    _KNOWN_TYPES |= type_set
 
 # Resolve's clip colours (clip colour) and flag / marker colours.
 CLIP_COLORS = [
@@ -164,11 +160,22 @@ CASE_LABELS = [
     (CASE_CAPITALIZE, "Capitalize first letter"),
 ]
 
-# A file extension: a dot, a letter, then up to four letters/digits, at the end.
-# ".v002" is a version, not an extension, so it is excluded.
-EXTENSION_RE = r"\.(?![vV]\d+$)[A-Za-z][A-Za-z0-9]{0,4}$"
+# Known media extensions (case-insensitive) so dot-versions like ".v002", ".v01a",
+# ".final", ".draft", or ".comp" are preserved instead of mistaken for extensions.
+MEDIA_EXTENSIONS = {
+    "mov", "mp4", "m4v", "mxf", "avi", "mkv", "webm", "wmv", "mpg", "mpeg",
+    "mts", "m2ts", "ts", "vob", "flv", "dv", "ogv", "3gp", "prores",
+    "r3d", "braw", "ari", "arx", "crm", "rmf", "cin", "raw",
+    "exr", "dpx", "tif", "tiff", "png", "jpg", "jpeg", "j2k", "jp2", "jxl",
+    "dng", "tga", "bmp", "psd", "psb", "hdr", "sgi", "iff", "webp", "heic",
+    "nef", "cr2", "cr3", "arw", "raf", "orf", "rw2",
+    "wav", "aif", "aiff", "mp3", "aac", "m4a", "flac", "ogg", "wma", "bwf",
+    "ac3", "dts",
+    "srt", "vtt", "ass", "ssa", "xml", "fcpxml", "edl", "ale", "aaf", "omf",
+}
 # Resolve's image-sequence range, e.g. "plate_[0001-0100]" or "plate [0001-0100]".
 SEQ_RANGE_RE = r"^(.*?)[\s._-]*\[\d+-\d+\]$"
+UNSAFE_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
 # ---------------------------------------------------------------------------
@@ -200,12 +207,14 @@ class RenameOp:
     case_sensitive: bool = True
     use_regex: bool = False
     affix_text: str = ""
+    affix_before_ext: bool = False
     remove_count: int = 0
     remove_position: int = 0
     enabled: bool = True
     # Numbering
     num_template: str = "{n}"
     num_placement: str = "replace"
+    num_before_ext: bool = False
     num_separator: str = "_"
     num_padding: int = 4
     num_increment: int = 10
@@ -215,6 +224,7 @@ class RenameOp:
     # Clean Name
     clean_extension: bool = True
     clean_seq_range: bool = True
+    clean_sanitize: bool = False
     # Change Case
     case_mode: str = "upper"
     case_skip_ext: bool = True
@@ -231,7 +241,8 @@ class RenameOp:
         elif self.op_type == OpType.PREFIX:
             return f'Prefix: "{self.affix_text}"'
         elif self.op_type == OpType.SUFFIX:
-            return f'Suffix: "{self.affix_text}"'
+            extra = " (before ext)" if self.affix_before_ext else ""
+            return f'Suffix: "{self.affix_text}"{extra}'
         elif self.op_type == OpType.NUMBERING:
             place = dict(PLACEMENT_LABELS).get(self.num_placement, self.num_placement)
             if self.num_start_mode == "continue":
@@ -240,7 +251,9 @@ class RenameOp:
                 start = f"from {self.num_start}"
             text = (f'Number "{self.num_template}" ({place.lower()}), {start}, '
                     f'step {self.num_increment}, pad {self.num_padding}')
-            if self.num_count_over == "timeline":
+            if self.num_placement == PLACE_AFTER and self.num_before_ext:
+                text += " [before ext]"
+            if self.num_count_over == "timeline" and self.num_start_mode != START_CONTINUE:
                 text += " [full-timeline positions]"
             return text
         elif self.op_type == OpType.CHANGE_CASE:
@@ -249,10 +262,12 @@ class RenameOp:
         elif self.op_type == OpType.CLEAN_NAME:
             parts = []
             if self.clean_extension:
-                parts.append("extension")
+                parts.append("strip ext")
             if self.clean_seq_range:
-                parts.append("sequence range")
-            return "Clean name: strip " + (" + ".join(parts) if parts else "nothing")
+                parts.append("strip seq range")
+            if self.clean_sanitize:
+                parts.append("trim & sanitize")
+            return "Clean name: " + (", ".join(parts) if parts else "nothing")
         elif self.op_type == OpType.REMOVE_START:
             return f"Remove {self.remove_count} chars from start"
         elif self.op_type == OpType.REMOVE_END:
@@ -288,47 +303,75 @@ class UndoRecord:
 # ---------------------------------------------------------------------------
 
 def expand_tokens(text: str, now: Optional[datetime] = None,
-                  extra: Optional[dict] = None) -> str:
-    """Replace date/time tokens (and any `extra` {token: value}) in text."""
+                  extra: Optional[dict] = None, escape_values: bool = False) -> str:
+    """Replace date/time tokens and any `extra` {token: value} in one pass."""
+    if not text or "{" not in text:
+        return text
     if now is None:
         now = datetime.now()
-    for token, formatter in DATETIME_TOKENS.items():
-        if token in text:
-            text = text.replace(token, formatter(now))
+    values = {tok: fmt(now) for tok, fmt in DATETIME_TOKENS.items()}
     if extra:
-        for token, value in extra.items():
-            if token in text:
-                text = text.replace(token, "" if value is None else str(value))
-    return text
+        for tok, val in extra.items():
+            values[tok] = "" if val is None else str(val)
+
+    def repl(m):
+        tok = m.group(0)
+        if tok not in values:
+            return tok
+        val = values[tok]
+        return re.escape(val) if escape_values else val
+
+    return re.sub(r"\{[A-Za-z0-9_]+\}", repl, text)
 
 
 # ---------------------------------------------------------------------------
 # Name helpers
 # ---------------------------------------------------------------------------
 
+def has_unsafe_filename_chars(name: str) -> bool:
+    """Return True if `name` contains characters illegal in common filesystems."""
+    return bool(name and UNSAFE_FILENAME_CHARS_RE.search(name))
+
+
+def sanitize_filename_chars(name: str) -> str:
+    """Trim whitespace and replace filesystem-unsafe characters with '_'."""
+    return UNSAFE_FILENAME_CHARS_RE.sub("_", name).strip()
+
+
+def natural_sort_key(text: str) -> list:
+    """Natural alphanumeric key (SH_2 before SH_10, case-insensitive)."""
+    return [(0, int(p)) if p.isdigit() else (1, p.lower())
+            for p in re.split(r"(\d+)", text or "") if p]
+
+
 def split_extension(name: str):
     """Split "clip.mov" into ("clip", ".mov"); ("clip", "") when there is none."""
-    m = re.search(EXTENSION_RE, name)
-    if not m or m.start() == 0:
+    dot = name.rfind(".")
+    if dot <= 0:
         return name, ""
-    return name[:m.start()], name[m.start():]
+    ext = name[dot + 1:]
+    if ext.lower() in MEDIA_EXTENSIONS:
+        return name[:dot], name[dot:]
+    return name, ""
 
 
-def clean_name(name: str, strip_extension: bool = True, strip_seq_range: bool = True) -> str:
-    """Strip a file extension and/or Resolve's "[0001-0100]" sequence range.
-
-    The same two steps as Shot Numbering (Clip Name), in the same order: the
-    extension first, since Resolve puts it after the range ("plate_[0001-0100].exr").
-    """
-    if strip_extension:
-        stem, _ext = split_extension(name)
-        if stem:
-            name = stem
+def clean_name(name: str, strip_extension: bool = True, strip_seq_range: bool = True,
+               sanitize: bool = False) -> str:
+    """Strip a media extension, "[0001-0100]" sequence range, and/or unsafe chars."""
+    stem, ext = split_extension(name)
+    target = stem if (strip_extension or ext) else name
     if strip_seq_range:
-        m = re.match(SEQ_RANGE_RE, name)
+        m = re.match(SEQ_RANGE_RE, target)
         if m and m.group(1):
-            name = m.group(1)
-    return name
+            target = m.group(1)
+    result = target if strip_extension else (target + ext)
+    if sanitize:
+        if strip_extension or not ext:
+            result = sanitize_filename_chars(result)
+        else:
+            s_part, e_part = split_extension(result)
+            result = sanitize_filename_chars(s_part) + e_part
+    return result
 
 
 def _title_word(word: str) -> str:
@@ -366,15 +409,9 @@ def format_number(value: int, padding: int) -> str:
 
 
 def numbering_regex(op: RenameOp):
-    """Compiled regex that finds this numbering op's number in an existing name.
-
-    Literal template text is escaped, {n} becomes the captured digits and any
-    other token matches anything. Placement decides where in the name to look:
-    the whole name (replace), its start (before) or its end (after), with the
-    separator in between.
-    """
+    """Compiled regex that finds this numbering op's number in an existing name."""
     template = op.num_template or NUMBER_TOKEN
-    tokens = [NUMBER_TOKEN] + list(DATETIME_TOKENS) + TIMELINE_TOKENS
+    tokens = ALL_KNOWN_TOKENS
     split_re = "(" + "|".join(re.escape(t) for t in tokens) + ")"
     pattern = ""
     seen_number = False
@@ -402,10 +439,13 @@ def highest_existing_number(op: RenameOp, names) -> Optional[int]:
     if rx is None:
         return None
     highest = None
+    strip_before_ext = bool(getattr(op, "num_before_ext", False)
+                            and op.num_placement == PLACE_AFTER)
     for name in names:
         if not isinstance(name, str):
             continue
-        m = rx.search(name)
+        candidate = split_extension(name)[0] if strip_before_ext else name
+        m = rx.search(candidate)
         if m:
             n = int(m.group(1))
             if highest is None or n > highest:
@@ -445,8 +485,10 @@ def apply_operation(name: str, op: RenameOp, now: Optional[datetime] = None,
     tokens = ctx.get("tokens") or {}
 
     if op.op_type == OpType.SEARCH_REPLACE:
-        search = expand_tokens(op.search_text, now, tokens)
+        search = expand_tokens(op.search_text, now, tokens, escape_values=op.use_regex)
         replace = expand_tokens(op.replace_text, now, tokens)
+        if not search:
+            return name
         if op.use_regex:
             try:
                 flags = 0 if op.case_sensitive else re.IGNORECASE
@@ -455,8 +497,7 @@ def apply_operation(name: str, op: RenameOp, now: Optional[datetime] = None,
                 pass
         else:
             if op.case_sensitive:
-                if search:
-                    name = name.replace(search, replace)
+                name = name.replace(search, replace)
             else:
                 try:
                     pattern = re.escape(search)
@@ -468,11 +509,18 @@ def apply_operation(name: str, op: RenameOp, now: Optional[datetime] = None,
         name = expand_tokens(op.affix_text, now, tokens) + name
 
     elif op.op_type == OpType.SUFFIX:
-        name = name + expand_tokens(op.affix_text, now, tokens)
+        affix = expand_tokens(op.affix_text, now, tokens)
+        if op.affix_before_ext:
+            stem, ext = split_extension(name)
+            name = (stem + affix + ext) if ext else (name + affix)
+        else:
+            name = name + affix
 
     elif op.op_type == OpType.NUMBERING:
         position = ctx.get("index", 0)
-        if op.num_count_over == COUNT_TIMELINE and ctx.get("full_index") is not None:
+        if (op.num_count_over == COUNT_TIMELINE
+                and op.num_start_mode != START_CONTINUE
+                and ctx.get("full_index") is not None):
             position = ctx["full_index"]
         base = (ctx.get("num_bases") or {}).get(op_index, op.num_start)
         number = format_number(base + position * op.num_increment, op.num_padding)
@@ -482,7 +530,11 @@ def apply_operation(name: str, op: RenameOp, now: Optional[datetime] = None,
         if op.num_placement == PLACE_BEFORE:
             name = text + op.num_separator + name
         elif op.num_placement == PLACE_AFTER:
-            name = name + op.num_separator + text
+            if op.num_before_ext:
+                stem, ext = split_extension(name)
+                name = (stem + op.num_separator + text + ext) if ext else (name + op.num_separator + text)
+            else:
+                name = name + op.num_separator + text
         else:
             name = text
 
@@ -490,14 +542,14 @@ def apply_operation(name: str, op: RenameOp, now: Optional[datetime] = None,
         name = change_case(name, op.case_mode, op.case_skip_ext)
 
     elif op.op_type == OpType.CLEAN_NAME:
-        name = clean_name(name, op.clean_extension, op.clean_seq_range)
+        name = clean_name(name, op.clean_extension, op.clean_seq_range, sanitize=op.clean_sanitize)
 
     elif op.op_type == OpType.REMOVE_START:
         name = name[op.remove_count:]
 
     elif op.op_type == OpType.REMOVE_END:
-        if op.remove_count > 0 and len(name) > op.remove_count:
-            name = name[:-op.remove_count]
+        if op.remove_count > 0:
+            name = name[:-op.remove_count] if op.remove_count < len(name) else ""
 
     elif op.op_type == OpType.REMOVE_POSITION:
         pos = op.remove_position
@@ -558,11 +610,13 @@ def pipeline_needs_all_names(operations: list) -> bool:
 # ---------------------------------------------------------------------------
 
 _OP_FIELDS = [
-    "search_text", "replace_text", "case_sensitive", "use_regex", "affix_text",
+    "search_text", "replace_text", "case_sensitive", "use_regex",
+    "affix_text", "affix_before_ext",
     "remove_count", "remove_position", "enabled",
-    "num_template", "num_placement", "num_separator", "num_padding",
-    "num_increment", "num_start", "num_start_mode", "num_count_over",
-    "clean_extension", "clean_seq_range", "case_mode", "case_skip_ext",
+    "num_template", "num_placement", "num_before_ext", "num_separator",
+    "num_padding", "num_increment", "num_start", "num_start_mode", "num_count_over",
+    "clean_extension", "clean_seq_range", "clean_sanitize",
+    "case_mode", "case_skip_ext",
 ]
 
 
@@ -651,8 +705,28 @@ def item_matches_attr_filters(info: dict, filters: Optional[dict]) -> bool:
     return True
 
 
+def parse_fps_and_df(fps_raw, df_raw="0") -> tuple:
+    """Return (fps_float, drop_frame_bool) from timeline settings strings."""
+    fps = 25.0
+    df = str(df_raw or "0").strip().lower() in ("1", "true", "yes")
+    if fps_raw not in (None, ""):
+        s = str(fps_raw).strip()
+        if "df" in s.lower() and "ndf" not in s.lower():
+            df = True
+        m = re.match(r"(\d+(?:\.\d+)?)", s)
+        if m:
+            try:
+                val = float(m.group(1))
+                if val > 0:
+                    fps = val
+            except ValueError:
+                pass
+    return fps, df
+
+
 def frames_to_tc(frames: int, fps: float, drop_frame: bool = False) -> str:
     """Timecode for an absolute frame count; drop-frame at 29.97 / 59.94."""
+    frames = max(0, int(frames or 0))
     nominal = int(round(fps)) or 25
     sep = ":"
     if drop_frame and nominal in (30, 60):
@@ -696,7 +770,46 @@ def _classify_type(type_str: str) -> str:
     return "Other"
 
 
-def _clip_to_item(clip, bin_index: int = 0) -> dict:
+def _read_clip_meta(clip, key: str) -> str:
+    if clip is None:
+        return ""
+    val = _call(clip, "GetMetadata", key, default="")
+    if val:
+        return str(val).strip()
+    val = _call(clip, "GetClipProperty", key, default="")
+    return str(val).strip() if val else ""
+
+
+def _build_conform_tokens(mpi, *, raw_name: str = "", bin_name: str = "",
+                          tc_str: str = "") -> dict:
+    _, ext = split_extension(raw_name)
+    reel = ""
+    if mpi is not None:
+        reel = str(_call(mpi, "GetClipProperty", "Reel Name", default="") or "").strip()
+    safe_tc = (tc_str or "").replace(":", "-").replace(";", "-")
+    return {
+        "{reel}": reel,
+        "{bin}": bin_name or "",
+        "{tc}": safe_tc,
+        "{scene}": _read_clip_meta(mpi, "Scene"),
+        "{shot}": _read_clip_meta(mpi, "Shot"),
+        "{take}": _read_clip_meta(mpi, "Take"),
+        "{ext}": ext,
+        "{source_raw}": raw_name,
+    }
+
+
+def _clip_uid_key(clip) -> str:
+    uid = _call(clip, "GetUniqueId", default="") or _call(clip, "GetMediaId", default="")
+    if uid:
+        return str(uid)
+    name = _call(clip, "GetName", default="")
+    if name:
+        return "name:" + str(name)
+    return f"id:{id(clip)}"
+
+
+def _clip_to_item(clip, bin_index: int = 0, bin_name: str = "") -> dict:
     """Build an item dict from a Resolve media pool clip object."""
     clip_name = clip.GetName() or ""
     media_id = _call(clip, "GetMediaId", default="") or _call(clip, "GetUniqueId", default="") or ""
@@ -706,6 +819,8 @@ def _clip_to_item(clip, bin_index: int = 0) -> dict:
         start_tc = clip.GetClipProperty("Start TC") or ""
     except Exception:
         pass
+    tokens = _build_conform_tokens(clip, raw_name=clip_name, bin_name=bin_name,
+                                   tc_str=str(start_tc))
     info = {
         "kind": TAB_MEDIA_POOL,
         "item": clip,
@@ -716,7 +831,7 @@ def _clip_to_item(clip, bin_index: int = 0) -> dict:
         "type_label": _classify_type(clip_type),
         "start_tc": str(start_tc),
         "bin_index": bin_index,
-        "tokens": {},
+        "tokens": tokens,
     }
     info.update(read_attrs(clip))
     return info
@@ -727,57 +842,84 @@ def _is_bin(obj) -> bool:
     return callable(getattr(obj, "GetClipList", None))
 
 
-def get_selected_media_pool_items(project) -> list:
-    """Return items based on the active Media Pool selection.
+def get_selected_media_pool_items(project, include_subfolders: bool = False) -> tuple:
+    """Return (items, had_selection) from the active Media Pool selection.
 
-    - If clips (non-bin items) are selected, return those clips.
-    - If only bins are selected, return all clips inside those bins.
-    - Returns an empty list when nothing is selected so the caller can
-      fall back to folder-based collection.
+    Combines directly selected clips and clips inside selected bins (recursing
+    into subfolders when requested), deduplicated by clip unique/media ID.
+    Returns ([], False) only when nothing is selected in the Media Pool.
     """
-    media_pool = project.GetMediaPool()
+    media_pool = project.GetMediaPool() if project else None
     if not media_pool:
-        return []
+        return [], False
     try:
         selected = media_pool.GetSelectedClips()
     except Exception:
-        return []
+        return [], False
     if not selected:
-        return []
+        return [], False
     if isinstance(selected, dict):
         selected = list(selected.values())
+    if not selected:
+        return [], False
 
     clips = [s for s in selected if not _is_bin(s)]
     bins = [s for s in selected if _is_bin(s)]
 
-    if clips:
-        return [_clip_to_item(c, i) for i, c in enumerate(clips)]
-
-    # Only bins selected — collect their contents.
     items: list = []
     seen: set = set()
-    for folder in bins:
-        for clip in folder.GetClipList() or []:
-            cid = id(clip)
+    visited_bins: set = set()
+
+    cur_folder = _call(media_pool, "GetCurrentFolder")
+    cur_bin_name = (_call(cur_folder, "GetName", default="") or "") if cur_folder else ""
+
+    for c in clips:
+        cid = _clip_uid_key(c)
+        if cid not in seen:
+            seen.add(cid)
+            items.append(_clip_to_item(c, len(items), bin_name=cur_bin_name))
+
+    def walk_bin(folder):
+        bkey = (_call(folder, "GetUniqueId", default="")
+                or _call(folder, "GetName", default="")
+                or f"id:{id(folder)}")
+        if bkey in visited_bins:
+            return
+        visited_bins.add(bkey)
+        bname = _call(folder, "GetName", default="") or ""
+        for clip in _call(folder, "GetClipList", default=[]) or []:
+            cid = _clip_uid_key(clip)
             if cid not in seen:
                 seen.add(cid)
-                items.append(_clip_to_item(clip, len(items)))
-    return items
+                items.append(_clip_to_item(clip, len(items), bin_name=bname))
+        if include_subfolders:
+            for sub in _call(folder, "GetSubFolderList", default=[]) or []:
+                walk_bin(sub)
+
+    for folder in bins:
+        walk_bin(folder)
+
+    return items, True
 
 
 def get_media_pool_items(project, recursive: bool = False, from_root: bool = False) -> list:
     """Get all items from the current (or root) media pool folder with type info."""
-    media_pool = project.GetMediaPool()
+    media_pool = project.GetMediaPool() if project else None
     if not media_pool:
         return []
     folder = media_pool.GetRootFolder() if from_root else media_pool.GetCurrentFolder()
     if not folder:
         return []
     items = []
+    seen = set()
 
     def collect_from_folder(f):
+        bname = _call(f, "GetName", default="") or ""
         for clip in f.GetClipList() or []:
-            items.append(_clip_to_item(clip, len(items)))
+            cid = _clip_uid_key(clip)
+            if cid not in seen:
+                seen.add(cid)
+                items.append(_clip_to_item(clip, len(items), bin_name=bname))
         if recursive:
             for sub in f.GetSubFolderList() or []:
                 collect_from_folder(sub)
@@ -788,7 +930,7 @@ def get_media_pool_items(project, recursive: bool = False, from_root: bool = Fal
 
 def get_all_media_pool_names(project) -> list:
     """Every clip name in the project's media pool (for "continue" numbering)."""
-    media_pool = project.GetMediaPool()
+    media_pool = project.GetMediaPool() if project else None
     root = media_pool.GetRootFolder() if media_pool else None
     names = []
 
@@ -806,11 +948,14 @@ def get_all_media_pool_names(project) -> list:
 
 
 def sort_media_pool_items(items: list, mode: str) -> list:
-    """Order media pool items for numbering: bin order, name or start TC."""
+    """Order media pool items for numbering: bin order, natural name or start TC."""
     if mode == "Name":
-        return sorted(items, key=lambda i: (i["name"].lower(), i.get("bin_index", 0)))
+        return sorted(items, key=lambda i: (natural_sort_key(i["name"]),
+                                            i["name"].lower(), i.get("bin_index", 0)))
     if mode == "Start TC":
-        return sorted(items, key=lambda i: (i.get("start_tc") or "~", i["name"].lower()))
+        return sorted(items, key=lambda i: (i.get("start_tc") or "~",
+                                            natural_sort_key(i["name"]),
+                                            i["name"].lower()))
     return sorted(items, key=lambda i: i.get("bin_index", 0))
 
 
@@ -825,25 +970,24 @@ def filter_media_pool_items(items: list, active_types: set, attr_filters: dict) 
 # ---------------------------------------------------------------------------
 
 def timeline_item_uid(item) -> str:
-    """Stable key for a TimelineItem across API calls.
-
-    Resolve hands back a fresh wrapper per call, so `==` and identity are useless
-    (verified on 21.0.4.5). GetUniqueId() is stable and distinct per instance.
-    """
+    """Stable key for a TimelineItem across API calls."""
     uid = _call(item, "GetUniqueId", default="")
     if uid:
         return "uid:" + str(uid)
     mpi = _call(item, "GetMediaPoolItem")
     mpi_id = _call(mpi, "GetUniqueId", default="") if mpi else ""
-    return "geo:%s:%s:%s:%s" % (mpi_id, _call(item, "GetStart", default=-1),
-                                _call(item, "GetEnd", default=-1),
-                                _call(item, "GetLeftOffset", default=-1))
+    tr = _call(item, "GetTrackTypeAndIndex", default=None) or []
+    tr_key = f"{tr[0]}:{tr[1]}" if len(tr) >= 2 else ""
+    return "geo:%s:%s:%s:%s:%s" % (mpi_id, tr_key, _call(item, "GetStart", default=-1),
+                                   _call(item, "GetEnd", default=-1),
+                                   _call(item, "GetLeftOffset", default=-1))
 
 
 def timeline_rename_supported(resolve_obj, timeline=None) -> bool:
     """Does this build have TimelineItem.SetName()? (DaVinci Resolve 20.2+)"""
     if timeline is not None:
-        for track in range(1, int(_call(timeline, "GetTrackCount", "video", default=0)) + 1):
+        count = int(_call(timeline, "GetTrackCount", "video", default=0) or 0)
+        for track in range(1, count + 1):
             items = _call(timeline, "GetItemListInTrack", "video", track, default=[]) or []
             if items:
                 return callable(getattr(items[0], "SetName", None))
@@ -878,63 +1022,150 @@ def get_timeline_selection(timeline):
     return [s for s in sel if s]
 
 
-def get_timeline_items(timeline, with_attrs: bool = True) -> list:
-    """Every video-track item on `timeline`, in timeline order (start, then track).
-
-    The same order as GetOrderedTimelineItems in the Shot Numbering scripts.
-    """
+def get_timeline_items(timeline, with_attrs: bool = True,
+                       include_audio: bool = False,
+                       with_meta_tokens: bool = False,
+                       fps: float = 25.0, drop_frame: bool = False) -> list:
+    """Every clip item on `timeline`, in timeline order (start, type, track)."""
     if timeline is None:
         return []
     tl_name = _call(timeline, "GetName", default="") or ""
     items = []
-    count = int(_call(timeline, "GetTrackCount", "video", default=0) or 0)
-    for track in range(1, count + 1):
-        for item in _call(timeline, "GetItemListInTrack", "video", track, default=[]) or []:
-            mpi = _call(item, "GetMediaPoolItem")
-            source = (_call(mpi, "GetName", default="") or "") if mpi else ""
-            info = {
-                "kind": TAB_TIMELINE,
-                "item": item,
-                "name": _call(item, "GetName", default="") or "",
-                "uid": timeline_item_uid(item),
-                "track": track,
-                "start": int(_call(item, "GetStart", default=0) or 0),
-                "source_name": source,
-                "type_label": f"V{track}",
-                "tokens": {
+    kinds = ("video", "audio") if include_audio else ("video",)
+    for kind in kinds:
+        prefix = "A" if kind == "audio" else "V"
+        count = int(_call(timeline, "GetTrackCount", kind, default=0) or 0)
+        for track in range(1, count + 1):
+            track_on = _call(timeline, "GetIsTrackEnabled", kind, track, default=True) is not False
+            track_locked = _call(timeline, "GetIsTrackLocked", kind, track, default=False) is True
+            raw_tname = _call(timeline, "GetTrackName", kind, track, default="") or ""
+            track_label = f"{prefix}{track}"
+            for item in _call(timeline, "GetItemListInTrack", kind, track, default=[]) or []:
+                if str(_call(item, "GetType", default="") or "").lower() == "transition":
+                    continue
+                mpi = _call(item, "GetMediaPoolItem")
+                source = (_call(mpi, "GetName", default="") or "") if mpi else ""
+                start_frame = int(_call(item, "GetStart", default=0) or 0)
+                clip_on = _call(item, "GetClipEnabled", default=True) is not False
+                tokens = {
                     "{source}": clean_name(source) if source else "",
-                    "{track}": f"V{track}",
+                    "{track}": track_label,
                     "{timeline}": tl_name,
-                },
-            }
-            if with_attrs:
-                info.update(read_attrs(item))
-            items.append(info)
-    items.sort(key=lambda i: (i["start"], i["track"]))
+                }
+                if with_meta_tokens:
+                    tc_str = frames_to_tc(start_frame, fps, drop_frame)
+                    tokens.update(_build_conform_tokens(
+                        mpi, raw_name=source, bin_name="", tc_str=tc_str))
+                    tokens["{track_name}"] = raw_tname or track_label
+                info = {
+                    "kind": TAB_TIMELINE,
+                    "item": item,
+                    "name": _call(item, "GetName", default="") or "",
+                    "uid": timeline_item_uid(item),
+                    "track": track,
+                    "track_type": kind,
+                    "track_key": track_label,
+                    "start": start_frame,
+                    "source_name": source,
+                    "type_label": track_label,
+                    "has_media": mpi is not None,
+                    "enabled": bool(track_on and clip_on),
+                    "track_locked": track_locked,
+                    "tokens": tokens,
+                }
+                if with_attrs:
+                    info.update(read_attrs(item))
+                items.append(info)
+    items.sort(key=lambda i: (i["start"], 0 if i.get("track_type", "video") == "video" else 1, i["track"]))
     return items
 
 
-def filter_to_selection(items: list, selection) -> tuple:
-    """(items that are in `selection`, number of selected items ignored).
-
-    Audio and subtitle items are dropped with GetTrackTypeAndIndex(): `items` only
-    holds video items, so they would never match anyway, but they are counted.
-    """
+def filter_to_selection(items: list, selection, include_audio: bool = False) -> tuple:
+    """(items that are in `selection`, number of selected items ignored)."""
+    allowed = {"video", "audio"} if include_audio else {"video"}
     keys = set()
     for sel in selection or []:
         track = _call(sel, "GetTrackTypeAndIndex", default=None)
-        if isinstance(track, (list, tuple)) and track and str(track[0]) != "video":
+        if isinstance(track, (list, tuple)) and track and str(track[0]).lower() not in allowed:
             continue
         keys.add(timeline_item_uid(sel))
     picked = [i for i in items if i["uid"] in keys]
     return picked, len(selection or []) - len(picked)
 
 
-def filter_timeline_items(items: list, tracks: Optional[set], attr_filters: dict) -> list:
-    """Timeline items on an enabled track that pass the attr filters."""
-    return [i for i in items
-            if (tracks is None or i["track"] in tracks)
-            and item_matches_attr_filters(i, attr_filters)]
+def filter_timeline_items(items: list, tracks: Optional[set], attr_filters: dict,
+                          skip_non_media: bool = False,
+                          skip_disabled: bool = False,
+                          skip_locked: bool = False) -> list:
+    """Timeline items on enabled/allowed tracks that pass attr & safety filters."""
+    out = []
+    for i in items:
+        if tracks is not None:
+            tkey = i.get("track_key", f"V{i['track']}")
+            ttype = i.get("track_type", "video")
+            if tkey not in tracks and not (ttype == "video" and i["track"] in tracks):
+                continue
+        if skip_non_media and not i.get("has_media", True):
+            continue
+        if skip_disabled and not i.get("enabled", True):
+            continue
+        if skip_locked and i.get("track_locked", False):
+            continue
+        if item_matches_attr_filters(i, attr_filters):
+            out.append(i)
+    return out
+
+
+def analyze_preview_names(shown_items: list, new_names: list,
+                          all_items: Optional[list] = None,
+                          operations: Optional[list] = None) -> dict:
+    """Detect collisions (case-insensitive, across full scope), blanks, and unsafe chars."""
+    has_enabled_op = any(op.enabled for op in (operations or []))
+    entries = []
+    seen_uids = set()
+    for info, new in zip(shown_items, new_names):
+        uid = info.get("uid")
+        seen_uids.add(uid)
+        changed = has_enabled_op and (new != info["name"]) and bool(new.strip())
+        entries.append((info, new, changed))
+    for info in (all_items or []):
+        uid = info.get("uid")
+        if uid not in seen_uids:
+            entries.append((info, info["name"], False))
+
+    groups = {}
+    for info, final_name, changed in entries:
+        stripped = final_name.strip()
+        if not stripped:
+            continue
+        groups.setdefault(stripped.casefold(), []).append((info, changed))
+
+    collision_keys = {
+        k for k, members in groups.items()
+        if len(members) > 1 and any(ch for _, ch in members)
+    }
+    collision_uids = set()
+    blank_uids = set()
+    unsafe_uids = set()
+    changed_count = 0
+    for info, new in zip(shown_items, new_names):
+        uid = info.get("uid")
+        stripped = new.strip()
+        if has_enabled_op and not stripped:
+            blank_uids.add(uid)
+        elif stripped and has_enabled_op and stripped.casefold() in collision_keys:
+            collision_uids.add(uid)
+        if has_enabled_op and stripped and new != info["name"]:
+            changed_count += 1
+            if has_unsafe_filename_chars(new):
+                unsafe_uids.add(uid)
+    return {
+        "collision_keys": collision_keys,
+        "collision_uids": collision_uids,
+        "blank_uids": blank_uids,
+        "unsafe_uids": unsafe_uids,
+        "changed_count": changed_count,
+    }
 
 
 def restore_plan(items: list) -> list:
@@ -944,19 +1175,28 @@ def restore_plan(items: list) -> list:
 
 
 def track_range_label(items: list) -> str:
-    """"V1", "V1-V3" or "V1, V3" style label for the tracks in `items`."""
-    tracks = sorted({i["track"] for i in items if "track" in i})
-    if not tracks:
-        return ""
-    if len(tracks) == 1:
-        return f"V{tracks[0]}"
-    if tracks == list(range(tracks[0], tracks[-1] + 1)):
-        return f"V{tracks[0]}–V{tracks[-1]}"
-    return ", ".join(f"V{t}" for t in tracks)
+    """"V1", "V1-V3", "V1, V3", or "V1-V2, A1" style label for tracks in `items`."""
+    parts = []
+    for ttype, prefix in (("video", "V"), ("audio", "A")):
+        tracks = sorted({
+            i["track"] for i in items
+            if "track" in i and i.get("track_type", "video") == ttype
+        })
+        if not tracks:
+            continue
+        if len(tracks) == 1:
+            parts.append(f"{prefix}{tracks[0]}")
+        elif tracks == list(range(tracks[0], tracks[-1] + 1)):
+            parts.append(f"{prefix}{tracks[0]}–{prefix}{tracks[-1]}")
+        else:
+            parts.append(", ".join(f"{prefix}{t}" for t in tracks))
+    return ", ".join(parts)
 
 
 def find_timeline_by_uid(project, uid: str):
     """The project's timeline with this unique id, or None."""
+    if not uid or project is None:
+        return None
     current = _call(project, "GetCurrentTimeline")
     if current is not None and _call(current, "GetUniqueId", default="") == uid:
         return current
@@ -1016,19 +1256,24 @@ def execute_rename(pairs: list, kind: str = TAB_MEDIA_POOL, timeline_uid: str = 
 
 
 def undo_lookup(items: list, mappings: list) -> list:
-    """[(item_info, old_name)] to revert. Matches by uid, then by the new name."""
+    """[(item_info, old_name)] to revert. Two passes: uid first, then new-name fallback."""
     by_uid = {i.get("uid"): i for i in items if i.get("uid")}
-    plan = []
     used = set()
-    for uid, old_name, new_name in mappings:
+    resolved = [None] * len(mappings)
+    for idx, (uid, old_name, _new_name) in enumerate(mappings):
         info = by_uid.get(uid)
-        if info is None:
-            info = next((i for i in items if i["name"] == new_name
-                         and id(i) not in used), None)
+        if info is not None and id(info) not in used:
+            used.add(id(info))
+            resolved[idx] = (info, old_name)
+    for idx, (_uid, old_name, new_name) in enumerate(mappings):
+        if resolved[idx] is not None:
+            continue
+        info = next((i for i in items if i["name"] == new_name
+                     and id(i) not in used), None)
         if info is not None:
             used.add(id(info))
-            plan.append((info, old_name))
-    return plan
+            resolved[idx] = (info, old_name)
+    return [pair for pair in resolved if pair is not None]
 
 
 def execute_undo(undo_record: UndoRecord, project) -> int:
@@ -1075,24 +1320,59 @@ def preset_from_dict(d: dict) -> RenamePreset:
     )
 
 
-def save_presets(presets: list) -> None:
-    """Save all presets to Fusion settings."""
+def presets_to_json(presets: list) -> str:
+    """Serialize presets to pretty-printed JSON for storage or file export."""
+    return json.dumps([preset_to_dict(p) for p in presets], indent=2)
+
+
+def presets_from_json(raw: str) -> list:
+    """Parse presets from JSON, isolating corrupted presets or operations."""
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    loaded = []
+    for entry in data:
+        if not isinstance(entry, dict) or not entry.get("name"):
+            continue
+        try:
+            preset = preset_from_dict(entry)
+            valid_ops = []
+            for op_dict in (preset.operations or []):
+                if isinstance(op_dict, dict):
+                    try:
+                        deserialize_op(op_dict)
+                        valid_ops.append(op_dict)
+                    except Exception:
+                        pass
+            preset.operations = valid_ops
+            loaded.append(preset)
+        except Exception:
+            pass
+    return loaded
+
+
+def save_presets(presets: list) -> bool:
+    """Save all presets to Fusion settings. Returns True on success."""
     try:
         fusion = resolve.Fusion()  # noqa: F821
-        fusion.SetData(f"{PREFS_KEY}.presets",
-                       json.dumps([preset_to_dict(p) for p in presets]))
+        fusion.SetData(f"{PREFS_KEY}.presets", json.dumps([preset_to_dict(p) for p in presets]))
+        return True
     except Exception as e:
         print(f"Error saving presets: {e}")
+        return False
 
 
 def load_presets() -> list:
-    """Load presets from Fusion settings."""
+    """Load presets from Fusion settings, ignoring corrupted entries."""
     try:
         fusion = resolve.Fusion()  # noqa: F821
         raw = fusion.GetData(f"{PREFS_KEY}.presets")
-        if not raw:
-            return []
-        return [preset_from_dict(d) for d in json.loads(raw)]
+        return presets_from_json(raw)
     except Exception:
         return []
 
@@ -1232,7 +1512,11 @@ QListWidget {
     color: #cccccc;
 }
 QListWidget::item { padding: 0px; }
-QListWidget::item:selected { background-color: transparent; }
+QListWidget::item:selected {
+    background-color: #2b4c73;
+    border: 1px solid #2d89ef;
+    border-radius: 2px;
+}
 QSplitter::handle {
     background-color: #555555;
     width: 3px;
@@ -1348,7 +1632,7 @@ class DragDropOpsList(QListWidget):
 
     def dropEvent(self, event):
         super().dropEvent(event)
-        self.order_changed.emit()
+        QTimer.singleShot(0, self.order_changed.emit)
 
 class AttrFilterWidget(QWidget):
     """Clip Color / Flag / Marker filter combos."""
@@ -1451,23 +1735,33 @@ class BatchRenameDialog(QDialog):
         self.mp_items: list = []          # fetched, unfiltered
         self.mp_shown: list = []          # filtered + sorted = numbering order
         self.mp_all_names: Optional[list] = None  # lazily, for "continue"
+        self.mp_folder_uid: str = ""
+        self.mp_source_kind: str = "folder"
+        self.mp_selected_uids: set = set()
+        self.mp_had_selection: bool = False
 
         # Timeline tab state
         self.tl_timeline = None
         self.tl_uid = ""
         self.tl_name = ""
-        self.tl_all: list = []            # every video item on the timeline
+        self.tl_fps = 25.0
+        self.tl_df = False
+        self.tl_all: list = []            # every video/audio item on the timeline
         self.tl_scope_items: list = []    # after the selection scope
         self.tl_shown: list = []          # after track + attr filters
         self.tl_supported = False
         self.tl_scope_message = ""
         self.tl_track_checks: dict = {}
+        self._tl_dirty: bool = False
 
         self.setWindowIcon(_make_app_icon())
-        self.resize(1450, 760)
-        self.setMinimumSize(900, 560)
+        self.resize(1450, 780)
+        self.setMinimumSize(940, 600)
         self.setStyleSheet(DARK_STYLE)
         self._build_ui()
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
         self._connect_signals()
         self._initial_state()
 
@@ -1475,6 +1769,27 @@ class BatchRenameDialog(QDialog):
         self._resolve_timer = QTimer(self)
         self._resolve_timer.timeout.connect(self._check_resolve_alive)
         self._resolve_timer.start(2000)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Escape:
+            if self.editing_index is not None:
+                self._exit_edit_mode()
+                event.accept()
+            return
+        if event.matches(QKeySequence.Undo):
+            focus_w = self.focusWidget()
+            if not isinstance(focus_w, (QLineEdit, QSpinBox)):
+                self._on_undo()
+                event.accept()
+                return
+        if key in (Qt.Key_Delete, Qt.Key_Backspace) and self.ops_list.hasFocus():
+            idx = self._get_selected_op_index()
+            if idx is not None:
+                self._on_delete_op_row(idx)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     # ------------------------------------------------------------------
     # Resolve lifecycle
@@ -1555,6 +1870,9 @@ class BatchRenameDialog(QDialog):
         affix_layout.addWidget(QLabel("Text:"))
         self.affix_field = QLineEdit()
         affix_layout.addWidget(self.affix_field, stretch=1)
+        self.affix_before_ext = QCheckBox("Before ext")
+        self.affix_before_ext.setToolTip("Insert suffix before known media extension (e.g. clip_v01.mov)")
+        affix_layout.addWidget(self.affix_before_ext)
         builder_layout.addWidget(self.affix_container)
 
         # Numbering
@@ -1565,12 +1883,14 @@ class BatchRenameDialog(QDialog):
         grid.setVerticalSpacing(4)
         self.num_template = QLineEdit("{n}")
         self.num_template.setToolTip(
-            "{n} is the number. Other text and tokens are allowed, e.g. SH_{n}.")
+            "{n} is the number. Conform and date tokens are allowed, e.g. {shot}_{n} or {reel}_{n}.")
         self.num_placement = QComboBox()
         for _key, label in PLACEMENT_LABELS:
             self.num_placement.addItem(label)
         self.num_separator = QLineEdit("_")
         self.num_separator.setMaximumWidth(50)
+        self.num_before_ext = QCheckBox("Before extension")
+        self.num_before_ext.setToolTip("Insert after stem before known media extension when Placement is 'After name'")
         self.num_padding = QSpinBox()
         self.num_padding.setRange(1, 10)
         self.num_padding.setValue(4)
@@ -1582,7 +1902,7 @@ class BatchRenameDialog(QDialog):
         self.num_start_mode.setToolTip(
             "Continue looks at every current name (the whole timeline, or the whole "
             "Media Pool) for numbers made by this template, and starts one "
-            "increment past the highest. If none are found it uses the start number.")
+            "increment past the highest. If none are found it keeps the start number.")
         self.num_start = QSpinBox()
         self.num_start.setRange(0, 999999999)
         self.num_start.setValue(10)
@@ -1594,26 +1914,25 @@ class BatchRenameDialog(QDialog):
                                       "Every clip on the timeline"])
         self.num_count_over.setToolTip(
             "Timeline tab only. 'Every clip on the timeline' numbers by position on "
-            "the whole timeline, so a selected or filtered subset gets the same "
-            "numbers a full run would give it (Shot Numbering's 'Keep full-timeline "
-            "numbers'). The Media Pool tab always counts the clips shown.")
+            "the whole timeline when using 'Start at'. The Media Pool tab always counts shown clips.")
         grid.addWidget(QLabel("Template:"), 0, 0)
         grid.addWidget(self.num_template, 0, 1, 1, 3)
         grid.addWidget(QLabel("Placement:"), 1, 0)
         grid.addWidget(self.num_placement, 1, 1)
         grid.addWidget(QLabel("Separator:"), 1, 2)
         grid.addWidget(self.num_separator, 1, 3)
-        grid.addWidget(QLabel("Padding:"), 2, 0)
-        grid.addWidget(self.num_padding, 2, 1)
-        grid.addWidget(QLabel("Increment:"), 2, 2)
-        grid.addWidget(self.num_increment, 2, 3)
-        grid.addWidget(QLabel("Start:"), 3, 0)
-        grid.addWidget(self.num_start_mode, 3, 1, 1, 3)
-        grid.addWidget(QLabel("Number:"), 4, 0)
-        grid.addWidget(self.num_start, 4, 1, 1, 2)
-        grid.addWidget(self.num_next_free, 4, 3)
-        grid.addWidget(QLabel("Count over:"), 5, 0)
-        grid.addWidget(self.num_count_over, 5, 1, 1, 3)
+        grid.addWidget(self.num_before_ext, 2, 1, 1, 3)
+        grid.addWidget(QLabel("Padding:"), 3, 0)
+        grid.addWidget(self.num_padding, 3, 1)
+        grid.addWidget(QLabel("Increment:"), 3, 2)
+        grid.addWidget(self.num_increment, 3, 3)
+        grid.addWidget(QLabel("Start:"), 4, 0)
+        grid.addWidget(self.num_start_mode, 4, 1, 1, 3)
+        grid.addWidget(QLabel("Number:"), 5, 0)
+        grid.addWidget(self.num_start, 5, 1, 1, 2)
+        grid.addWidget(self.num_next_free, 5, 3)
+        grid.addWidget(QLabel("Count over:"), 6, 0)
+        grid.addWidget(self.num_count_over, 6, 1, 1, 3)
         grid.setColumnStretch(1, 1)
         builder_layout.addWidget(self.num_container)
 
@@ -1633,15 +1952,18 @@ class BatchRenameDialog(QDialog):
 
         # Clean Name
         self.clean_container = QWidget()
-        clean_layout = QHBoxLayout(self.clean_container)
+        clean_layout = QVBoxLayout(self.clean_container)
         clean_layout.setContentsMargins(0, 0, 0, 0)
+        clean_layout.setSpacing(2)
         self.clean_ext = QCheckBox("Strip file extension (.mov, .R3D)")
         self.clean_ext.setChecked(True)
         self.clean_seq = QCheckBox("Strip sequence range [0001-0100]")
         self.clean_seq.setChecked(True)
+        self.clean_sanitize = QCheckBox("Trim whitespace && sanitize illegal filename chars (\\ / : * ? \" < > |)")
+        self.clean_sanitize.setChecked(False)
         clean_layout.addWidget(self.clean_ext)
         clean_layout.addWidget(self.clean_seq)
-        clean_layout.addStretch()
+        clean_layout.addWidget(self.clean_sanitize)
         builder_layout.addWidget(self.clean_container)
 
         # Remove
@@ -1708,8 +2030,13 @@ class BatchRenameDialog(QDialog):
         self.load_preset_btn = QPushButton("Load")
         self.delete_preset_btn = QPushButton("Delete")
         self.default_preset_btn = QPushButton("Set as Default")
+        self.export_presets_btn = QPushButton("Export")
+        self.export_presets_btn.setToolTip("Export presets to a JSON file")
+        self.import_presets_btn = QPushButton("Import")
+        self.import_presets_btn.setToolTip("Import presets from a JSON file")
         for b in (self.save_preset_btn, self.load_preset_btn,
-                  self.delete_preset_btn, self.default_preset_btn):
+                  self.delete_preset_btn, self.default_preset_btn,
+                  self.export_presets_btn, self.import_presets_btn):
             preset_btn_row.addWidget(b)
         preset_btn_row.addStretch()
         preset_layout.addLayout(preset_btn_row)
@@ -1721,6 +2048,7 @@ class BatchRenameDialog(QDialog):
         self.rename_btn = QPushButton("Rename")
         self.rename_btn.setMinimumHeight(44)
         self.undo_btn = QPushButton("Undo Last (0)")
+        self.undo_btn.setToolTip("Nothing to undo (Ctrl+Z)")
         self.undo_btn.setMinimumHeight(44)
         self.undo_btn.setMinimumWidth(120)
         action_row.addWidget(self.rename_btn, stretch=1)
@@ -1741,13 +2069,15 @@ class BatchRenameDialog(QDialog):
         self.tabs.setTabToolTip(1, "Rename clip instances on the current timeline only")
         return self.tabs
 
-    def _preview_header(self, refresh_btn, collision_label):
+    def _preview_header(self, refresh_btn, collision_label, changed_cb, count_label):
         row = QHBoxLayout()
         row.setContentsMargins(0, 2, 0, 2)
         lbl = QLabel("Preview")
         lbl.setStyleSheet("font-weight: bold; font-size: 13px;")
         row.addWidget(lbl)
         row.addWidget(refresh_btn)
+        row.addWidget(changed_cb)
+        row.addWidget(count_label)
         row.addWidget(collision_label, stretch=1)
         return row
 
@@ -1765,11 +2095,12 @@ class BatchRenameDialog(QDialog):
         self.mp_banner.setStyleSheet(BANNER_STYLE.format(bg=TAB_ACCENT[TAB_MEDIA_POOL]))
         lay.addWidget(self.mp_banner)
 
-        src = QLabel("Source: the clips selected in the Media Pool (or the clips in "
-                     "selected bins). With nothing selected, the current bin.")
-        src.setWordWrap(True)
-        src.setStyleSheet("color: #999999;")
-        lay.addWidget(src)
+        self.mp_source_note = QLabel(
+            "Source: clips selected in the Media Pool (or clips in selected bins). "
+            "With nothing selected, the current bin.")
+        self.mp_source_note.setWordWrap(True)
+        self.mp_source_note.setStyleSheet("color: #999999;")
+        lay.addWidget(self.mp_source_note)
 
         filter_group = QGroupBox("Filters")
         fl = QVBoxLayout(filter_group)
@@ -1801,8 +2132,12 @@ class BatchRenameDialog(QDialog):
         lay.addWidget(filter_group)
 
         self.mp_refresh_btn = QPushButton("Refresh from Resolve")
+        self.mp_changed_only = QCheckBox("Show changed only")
+        self.mp_change_count = QLabel("")
+        self.mp_change_count.setStyleSheet("color: #999999;")
         self.mp_collision = QLabel("")
-        lay.addLayout(self._preview_header(self.mp_refresh_btn, self.mp_collision))
+        lay.addLayout(self._preview_header(
+            self.mp_refresh_btn, self.mp_collision, self.mp_changed_only, self.mp_change_count))
         self.mp_tree = _make_tree(["Type", "Color", "Original Name", "New Name"],
                                   [100, 70, 300, 300])
         lay.addWidget(self.mp_tree, stretch=1)
@@ -1835,21 +2170,45 @@ class BatchRenameDialog(QDialog):
         fl.addLayout(scope_row)
 
         track_row = QHBoxLayout()
-        track_row.addWidget(QLabel("Video tracks:"))
+        track_row.addWidget(QLabel("Tracks:"), alignment=Qt.AlignTop)
+        self.tl_tracks_scroll = QScrollArea()
+        self.tl_tracks_scroll.setWidgetResizable(True)
+        self.tl_tracks_scroll.setFrameShape(QScrollArea.NoFrame)
+        self.tl_tracks_scroll.setMaximumHeight(64)
         self.tl_tracks_box = QWidget()
-        self.tl_tracks_layout = QHBoxLayout(self.tl_tracks_box)
+        self.tl_tracks_layout = QGridLayout(self.tl_tracks_box)
         self.tl_tracks_layout.setContentsMargins(0, 0, 0, 0)
-        track_row.addWidget(self.tl_tracks_box)
-        track_row.addStretch()
+        self.tl_tracks_layout.setHorizontalSpacing(10)
+        self.tl_tracks_layout.setVerticalSpacing(2)
+        self.tl_tracks_scroll.setWidget(self.tl_tracks_box)
+        track_row.addWidget(self.tl_tracks_scroll, stretch=1)
         fl.addLayout(track_row)
+
+        safe_row = QHBoxLayout()
+        self.tl_include_audio = QCheckBox("Include audio tracks")
+        self.tl_skip_non_media = QCheckBox("Skip titles/generators")
+        self.tl_skip_disabled = QCheckBox("Skip disabled clips")
+        self.tl_skip_locked = QCheckBox("Skip locked tracks")
+        self.tl_skip_locked.setChecked(True)
+        for cb in (self.tl_include_audio, self.tl_skip_non_media,
+                   self.tl_skip_disabled, self.tl_skip_locked):
+            safe_row.addWidget(cb)
+        self.tl_locked_note = QLabel("")
+        self.tl_locked_note.setStyleSheet("color: #f0ad4e;")
+        safe_row.addWidget(self.tl_locked_note, stretch=1)
+        fl.addLayout(safe_row)
 
         self.tl_attr = AttrFilterWidget()
         fl.addWidget(self.tl_attr)
         lay.addWidget(filter_group)
 
         self.tl_refresh_btn = QPushButton("Refresh from Resolve")
+        self.tl_changed_only = QCheckBox("Show changed only")
+        self.tl_change_count = QLabel("")
+        self.tl_change_count.setStyleSheet("color: #999999;")
         self.tl_collision = QLabel("")
-        header = self._preview_header(self.tl_refresh_btn, self.tl_collision)
+        header = self._preview_header(
+            self.tl_refresh_btn, self.tl_collision, self.tl_changed_only, self.tl_change_count)
         self.tl_restore_btn = QPushButton("Restore Media Pool Names")
         self.tl_restore_btn.setToolTip(
             "Set the timeline clips in scope (the selected preview rows, or every "
@@ -1872,6 +2231,10 @@ class BatchRenameDialog(QDialog):
         self.op_type_combo.currentIndexChanged.connect(self._on_op_type_changed)
         self.add_op_btn.clicked.connect(self._on_add_operation)
         self.cancel_edit_btn.clicked.connect(self._on_cancel_edit)
+        for fld in (self.search_field, self.replace_field, self.affix_field,
+                    self.num_template, self.num_separator):
+            fld.returnPressed.connect(self._on_add_operation)
+        self.preset_name.returnPressed.connect(self._on_save_preset)
         self.move_up_btn.clicked.connect(self._on_move_up)
         self.move_down_btn.clicked.connect(self._on_move_down)
         self.edit_op_btn.clicked.connect(self._on_edit_operation)
@@ -1884,6 +2247,8 @@ class BatchRenameDialog(QDialog):
         self.load_preset_btn.clicked.connect(self._on_load_preset)
         self.delete_preset_btn.clicked.connect(self._on_delete_preset)
         self.default_preset_btn.clicked.connect(self._on_default_preset)
+        self.export_presets_btn.clicked.connect(self._on_export_presets)
+        self.import_presets_btn.clicked.connect(self._on_import_presets)
         self.preset_combo.currentIndexChanged.connect(self._update_default_button)
         self.num_next_free.clicked.connect(self._on_next_free)
         self.num_start_mode.currentIndexChanged.connect(self._on_op_type_changed)
@@ -1897,12 +2262,18 @@ class BatchRenameDialog(QDialog):
             cb.stateChanged.connect(self._update_preview)
         self.mp_attr.changed.connect(self._update_preview)
         self.mp_sort.currentIndexChanged.connect(self._update_preview)
+        self.mp_changed_only.stateChanged.connect(self._sync_changed_only)
         self.mp_tree.itemSelectionChanged.connect(self._update_rename_button)
 
         # Timeline tab
         self.tl_refresh_btn.clicked.connect(self._refresh_tl)
         self.tl_scope.currentIndexChanged.connect(self._refresh_tl)
+        self.tl_include_audio.stateChanged.connect(self._refresh_tl)
+        self.tl_skip_non_media.stateChanged.connect(self._update_preview)
+        self.tl_skip_disabled.stateChanged.connect(self._update_preview)
+        self.tl_skip_locked.stateChanged.connect(self._update_preview)
         self.tl_attr.changed.connect(self._update_preview)
+        self.tl_changed_only.stateChanged.connect(self._sync_changed_only)
         self.tl_restore_btn.clicked.connect(self._on_restore)
         self.tl_tree.itemSelectionChanged.connect(self._update_rename_button)
 
@@ -1933,28 +2304,68 @@ class BatchRenameDialog(QDialog):
     def _tab(self) -> str:
         return TAB_TIMELINE if self.tabs.currentIndex() == 1 else TAB_MEDIA_POOL
 
+    def _sync_changed_only(self, state):
+        checked = state == Qt.Checked.value if hasattr(Qt.Checked, "value") else bool(state)
+        for cb in (self.mp_changed_only, self.tl_changed_only):
+            if cb.isChecked() != checked:
+                cb.blockSignals(True)
+                cb.setChecked(checked)
+                cb.blockSignals(False)
+        self._update_preview()
+
     def _on_tab_changed(self, *_):
         tab = self._tab()
         label = "Timeline Clips" if tab == TAB_TIMELINE else "Media Pool Clips"
         self.setWindowTitle(f"Batch Rename v{SCRIPT_VERSION} — {label}")
-        hint = "Tokens: {date} {time} {year} {month} {day}..."
+        hint = "Tokens: {reel} {bin} {tc} {scene} {shot} {take} {ext} {source_raw} {date}..."
         if tab == TAB_TIMELINE:
-            hint = "Tokens: {source} {track} {timeline} {date} {time}..."
+            hint = "Tokens: {source} {track} {track_name} {timeline} {tc} {reel} {shot} {ext} {date}..."
         self.affix_field.setPlaceholderText(hint)
         self.replace_field.setPlaceholderText("Replace with — " + hint)
+        if tab == TAB_TIMELINE and self._tl_dirty:
+            self._tl_dirty = False
+            self._refresh_tl(update=False)
         self._update_preview()
 
     # ------------------------------------------------------------------
     # Fetching
     # ------------------------------------------------------------------
 
+    def _current_mp_snapshot(self):
+        mp = _call(self.project, "GetMediaPool")
+        cur_folder = _call(mp, "GetCurrentFolder") if mp else None
+        folder_uid = _call(cur_folder, "GetUniqueId", default="") if cur_folder else ""
+        if not folder_uid and cur_folder is not None:
+            folder_uid = _call(cur_folder, "GetName", default="") or ""
+        return str(folder_uid), self.include_subfolders.isChecked()
+
     def _refresh_mp(self, *_, update: bool = True):
-        selected = get_selected_media_pool_items(self.project)
-        if selected:
+        inc_sub = self.include_subfolders.isChecked()
+        folder_uid, _ = self._current_mp_snapshot()
+        selected, had_sel = get_selected_media_pool_items(
+            self.project, include_subfolders=inc_sub)
+        self.mp_folder_uid = folder_uid
+        self.mp_had_selection = had_sel
+        if had_sel:
+            self.mp_source_kind = "selection"
             self.mp_items = selected
+            self.mp_selected_uids = {i["uid"] for i in selected}
+            if selected:
+                self.mp_source_note.setText(
+                    f"Source: {len(selected)} item(s) from Media Pool selection.")
+                self.mp_source_note.setStyleSheet("color: #999999;")
+            else:
+                self.mp_source_note.setText(
+                    "Source: selected bin(s) contain 0 clips (clear selection to use current bin).")
+                self.mp_source_note.setStyleSheet("color: #f0ad4e;")
         else:
-            self.mp_items = get_media_pool_items(
-                self.project, self.include_subfolders.isChecked())
+            self.mp_source_kind = "folder"
+            self.mp_items = get_media_pool_items(self.project, recursive=inc_sub)
+            self.mp_selected_uids = set()
+            self.mp_source_note.setText(
+                f"Source: {len(self.mp_items)} item(s) in current bin"
+                + (" (including subfolders)." if inc_sub else "."))
+            self.mp_source_note.setStyleSheet("color: #999999;")
         self.mp_all_names = None
         if update:
             self._update_preview()
@@ -1970,18 +2381,25 @@ class BatchRenameDialog(QDialog):
         self.tl_timeline = tl
         self.tl_uid = _call(tl, "GetUniqueId", default="") if tl else ""
         self.tl_name = _call(tl, "GetName", default="") if tl else ""
+        self.tl_fps, self.tl_df = parse_fps_and_df(
+            _call(tl, "GetSetting", "timelineFrameRate", default=25) if tl else 25,
+            _call(tl, "GetSetting", "timelineDropFrameTimecode", default="0") if tl else "0",
+        )
         self.tl_supported = tl is not None and timeline_rename_supported(resolve, tl)  # noqa: F821
-        self.tl_all = get_timeline_items(tl) if tl else []
-        self.tl_scope_items, self.tl_scope_message = self._apply_scope(tl, self.tl_all)
-        self._rebuild_track_checks(tl)
+        inc_audio = self.tl_include_audio.isChecked()
+        self.tl_all = get_timeline_items(
+            tl, include_audio=inc_audio, with_meta_tokens=True,
+            fps=self.tl_fps, drop_frame=self.tl_df) if tl else []
+        self.tl_scope_items, self.tl_scope_message = self._apply_scope(
+            tl, self.tl_all, include_audio=inc_audio)
+        self._rebuild_track_checks(tl, include_audio=inc_audio)
         self._update_tl_banner()
+        self._tl_dirty = False
         if update:
             self._update_preview()
 
-    def _apply_scope(self, tl, items):
-        """(items in scope, note). A selection scope never falls back to the
-        whole timeline: renaming everything when nothing is selected would be a
-        surprise."""
+    def _apply_scope(self, tl, items, include_audio: bool = False):
+        """(items in scope, note). A selection scope never falls back to whole timeline."""
         has_api = has_timeline_selection_api(tl)
         self.tl_scope.model().item(1).setEnabled(has_api or tl is None)
         if self.tl_scope.currentIndex() != 1:
@@ -1989,29 +2407,52 @@ class BatchRenameDialog(QDialog):
         if not has_api:
             return [], "Needs DaVinci Resolve 21.0.4+ (Timeline.GetSelectedClips)."
         selection = get_timeline_selection(tl) or []
-        picked, ignored = filter_to_selection(items, selection)
+        picked, ignored = filter_to_selection(items, selection, include_audio=include_audio)
         if not selection:
             return [], "Nothing is selected on the timeline. Select clips, then Refresh."
-        note = f"{len(picked)} selected video clip(s)"
+        kind_noun = "clip(s)" if include_audio else "video clip(s)"
+        note = f"{len(picked)} selected {kind_noun}"
         if ignored:
-            note += f"; {ignored} audio/other item(s) ignored"
+            note += f"; {ignored} other item(s) ignored"
         return picked, note
 
-    def _rebuild_track_checks(self, tl):
+    def _rebuild_track_checks(self, tl, include_audio: bool = False):
         previous = {t: cb.isChecked() for t, cb in self.tl_track_checks.items()}
         _clear_layout(self.tl_tracks_layout)
         self.tl_track_checks = {}
-        count = int(_call(tl, "GetTrackCount", "video", default=0) or 0) if tl else 0
-        for t in range(1, count + 1):
-            name = _call(tl, "GetTrackName", "video", t, default="") or ""
-            label = f"V{t}" if not name or name == f"Video {t}" else f"V{t} {name}"
-            cb = QCheckBox(label)
-            cb.setChecked(previous.get(t, True))
-            cb.stateChanged.connect(self._update_preview)
-            self.tl_tracks_layout.addWidget(cb)
-            self.tl_track_checks[t] = cb
-        if not count:
-            self.tl_tracks_layout.addWidget(QLabel("(no timeline)"))
+        kinds = (("video", "V", "Video"), ("audio", "A", "Audio")) if include_audio else (("video", "V", "Video"),)
+        col = 0
+        row = 0
+        locked_tracks = []
+        total_tracks = 0
+        if tl is not None:
+            for kind, prefix, std_prefix in kinds:
+                count = int(_call(tl, "GetTrackCount", kind, default=0) or 0)
+                total_tracks += count
+                for t in range(1, count + 1):
+                    key = f"{prefix}{t}"
+                    name = _call(tl, "GetTrackName", kind, t, default="") or ""
+                    label = key if not name or name == f"{std_prefix} {t}" else f"{key} {name}"
+                    if _call(tl, "GetIsTrackLocked", kind, t, default=False) is True:
+                        locked_tracks.append(key)
+                        label += " [L]"
+                    cb = QCheckBox(label.replace("&", "&&"))
+                    cb.setChecked(previous.get(key, True))
+                    cb.stateChanged.connect(self._update_preview)
+                    self.tl_tracks_layout.addWidget(cb, row, col)
+                    self.tl_track_checks[key] = cb
+                    col += 1
+                    if col >= 6:
+                        col = 0
+                        row += 1
+        if tl is None:
+            self.tl_tracks_layout.addWidget(QLabel("(no timeline)"), 0, 0)
+        elif total_tracks == 0:
+            self.tl_tracks_layout.addWidget(QLabel("(no video tracks)"), 0, 0)
+        if locked_tracks:
+            self.tl_locked_note.setText(f"Locked: {', '.join(locked_tracks)}")
+        else:
+            self.tl_locked_note.setText("")
 
     def _update_tl_banner(self):
         if self.tl_timeline is None:
@@ -2021,8 +2462,9 @@ class BatchRenameDialog(QDialog):
             text = ("<b>TIMELINE CLIPS</b> — renaming timeline clips needs "
                     "DaVinci Resolve 20.2 or newer (TimelineItem.SetName).")
         else:
+            safe_tl = html.escape(self.tl_name)
             text = (f"<b>TIMELINE CLIPS</b> — renames clip instances on timeline "
-                    f"<b>“{self.tl_name}”</b> only. Media Pool clips are "
+                    f"<b>“{safe_tl}”</b> only. Media Pool clips are "
                     "<b>not</b> changed. Two uses of the same source can get "
                     "different names, and a renamed clip keeps its own name from then "
                     "on: it no longer follows Media Pool renames.")
@@ -2050,7 +2492,12 @@ class BatchRenameDialog(QDialog):
         return {t for t, cb in self.tl_track_checks.items() if cb.isChecked()}
 
     def _tl_shown_from(self, items):
-        return filter_timeline_items(items, self._tl_tracks(), self.tl_attr.state())
+        return filter_timeline_items(
+            items, self._tl_tracks(), self.tl_attr.state(),
+            skip_non_media=self.tl_skip_non_media.isChecked(),
+            skip_disabled=self.tl_skip_disabled.isChecked(),
+            skip_locked=self.tl_skip_locked.isChecked(),
+        )
 
     def _compute(self, tab, shown, all_items=None):
         """New names for `shown`, exactly as the preview shows them."""
@@ -2069,50 +2516,74 @@ class BatchRenameDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _update_preview(self, *_):
-        self.mp_shown = self._mp_shown_from(self.mp_items)
-        self._fill_tree(TAB_MEDIA_POOL, self.mp_tree, self.mp_collision, self.mp_shown)
-        self.tl_shown = self._tl_shown_from(self.tl_scope_items)
-        self._fill_tree(TAB_TIMELINE, self.tl_tree, self.tl_collision, self.tl_shown)
+        if self._tab() == TAB_TIMELINE:
+            self.tl_shown = self._tl_shown_from(self.tl_scope_items)
+            self._fill_tree(TAB_TIMELINE, self.tl_tree, self.tl_collision,
+                            self.tl_shown, self.tl_all, self.tl_change_count,
+                            self.tl_changed_only.isChecked())
+        else:
+            self.mp_shown = self._mp_shown_from(self.mp_items)
+            self._fill_tree(TAB_MEDIA_POOL, self.mp_tree, self.mp_collision,
+                            self.mp_shown, self.mp_items, self.mp_change_count,
+                            self.mp_changed_only.isChecked())
         self._update_rename_button()
 
     def _row_values(self, tab, info, new):
         color = info.get("clip_color", "")
         if tab == TAB_TIMELINE:
-            return [f"V{info['track']}", self._tl_tc(info["start"]), color,
-                    info.get("source_name", ""), info["name"], new]
+            return [info.get("type_label", f"V{info['track']}"), self._tl_tc(info["start"]),
+                    color, info.get("source_name", ""), info["name"], new]
         return [info["type_label"], color, info["name"], new]
 
     def _tl_tc(self, frame):
-        tl = self.tl_timeline
-        try:
-            fps = float(_call(tl, "GetSetting", "timelineFrameRate", default=25) or 25)
-        except (TypeError, ValueError):
-            fps = 25.0
-        df = str(_call(tl, "GetSetting", "timelineDropFrameTimecode", default="0")) in ("1", "True")
-        return frames_to_tc(frame, fps, df)
+        return frames_to_tc(frame, self.tl_fps, self.tl_df)
 
-    def _fill_tree(self, tab, tree, collision_label, shown):
+    def _fill_tree(self, tab, tree, collision_label, shown, all_items, count_label, changed_only):
         tree.blockSignals(True)
         tree.clear()
         collision_label.setText("")
         collision_label.setStyleSheet("")
         new_names = self._compute(tab, shown) if self.operations else [i["name"] for i in shown]
-        counts = Counter(new_names)
-        collisions = {n for n, c in counts.items() if c > 1}
-        if collisions and self.operations:
-            affected = sum(1 for n in new_names if n in collisions)
-            collision_label.setText(
-                f"WARNING: {len(collisions)} name collision(s) affecting {affected} clips")
+        analysis = analyze_preview_names(shown, new_names, all_items=all_items,
+                                         operations=self.operations)
+        collisions = analysis["collision_uids"]
+        blanks = analysis["blank_uids"]
+        unsafe = analysis["unsafe_uids"]
+        changed_cnt = analysis["changed_count"]
+
+        count_label.setText(f"({changed_cnt} of {len(shown)} will change)")
+        warns = []
+        if collisions:
+            warns.append(f"{len(analysis['collision_keys'])} collision(s) ({len(collisions)} row(s))")
+        if blanks:
+            warns.append(f"{len(blanks)} blank (skipped)")
+        if unsafe:
+            warns.append(f"{len(unsafe)} filename-unsafe")
+        if warns:
+            collision_label.setText("WARNING: " + "; ".join(warns))
             collision_label.setStyleSheet("color: #FF6B6B; font-weight: bold;")
+
         new_col = 5 if tab == TAB_TIMELINE else 3
         for idx, (info, new) in enumerate(zip(shown, new_names)):
-            clash = self.operations and new in collisions
-            display = new + "  [COLLISION]" if clash else new
+            uid = info.get("uid")
+            is_changed = new != info["name"]
+            if changed_only and not is_changed and uid not in blanks and uid not in collisions:
+                continue
+            tags = []
+            if uid in blanks:
+                tags.append("[EMPTY — SKIPPED]")
+            if uid in collisions:
+                tags.append("[COLLISION]")
+            if uid in unsafe:
+                tags.append("[UNSAFE CHARS]")
+            display = (f"{new}  {' '.join(tags)}").strip() if tags else new
             tw = QTreeWidgetItem(tree, self._row_values(tab, info, display))
             tw.setData(0, Qt.UserRole, idx)
-            if clash:
+            if uid in blanks or uid in collisions:
                 tw.setForeground(new_col, QColor("#FF6B6B"))
-            elif new != info["name"]:
+            elif uid in unsafe:
+                tw.setForeground(new_col, QColor("#f0ad4e"))
+            elif is_changed:
                 tw.setForeground(new_col, QColor("#8fd18f"))
         tree.blockSignals(False)
 
@@ -2168,6 +2639,7 @@ class BatchRenameDialog(QDialog):
         self.ops_list.clear()
         for i, op in enumerate(self.operations):
             item = QListWidgetItem(self.ops_list)
+            item.setData(Qt.UserRole, op)
             widget = OperationRowWidget(i, op)
             widget.delete_clicked.connect(self._on_delete_op_row)
             widget.toggled.connect(self._on_op_toggled)
@@ -2176,6 +2648,8 @@ class BatchRenameDialog(QDialog):
 
     def _on_delete_op_row(self, index: int):
         if 0 <= index < len(self.operations):
+            if self.editing_index is not None:
+                self._exit_edit_mode()
             self.operations.pop(index)
             self._refresh_ops_list()
             self._update_preview()
@@ -2188,10 +2662,12 @@ class BatchRenameDialog(QDialog):
     def _on_ops_reordered(self):
         new_ops = []
         for i in range(self.ops_list.count()):
-            widget = self.ops_list.itemWidget(self.ops_list.item(i))
-            if widget and hasattr(widget, "op"):
-                new_ops.append(widget.op)
+            op = self.ops_list.item(i).data(Qt.UserRole)
+            if isinstance(op, RenameOp):
+                new_ops.append(op)
         if len(new_ops) == len(self.operations):
+            if self.editing_index is not None:
+                self._exit_edit_mode()
             self.operations = new_ops
         self._refresh_ops_list()
         self._update_preview()
@@ -2214,28 +2690,56 @@ class BatchRenameDialog(QDialog):
         self.preset_combo.blockSignals(False)
 
     def _apply_preset(self, preset: RenamePreset):
-        self.operations = [deserialize_op(d) for d in preset.operations]
+        if self.editing_index is not None:
+            self._exit_edit_mode()
+        ops = []
+        for d in (preset.operations or []):
+            try:
+                ops.append(deserialize_op(d))
+            except Exception:
+                pass
+        self.operations = ops
+        pf = preset.filters or {}
         for cb_id, label, _ in CLIP_TYPE_FILTERS:
-            if cb_id in preset.filters:
-                self.filter_checks[label].setChecked(preset.filters[cb_id])
-        if "FilterOther" in preset.filters:
-            self.filter_checks["Other"].setChecked(preset.filters["FilterOther"])
+            cb = self.filter_checks[label]
+            cb.blockSignals(True)
+            cb.setChecked(bool(pf.get(cb_id, True)))
+            cb.blockSignals(False)
+        cb_other = self.filter_checks["Other"]
+        cb_other.blockSignals(True)
+        cb_other.setChecked(bool(pf.get("FilterOther", True)))
+        cb_other.blockSignals(False)
         self.include_subfolders.blockSignals(True)
-        self.include_subfolders.setChecked(preset.include_subfolders)
+        self.include_subfolders.setChecked(bool(preset.include_subfolders))
         self.include_subfolders.blockSignals(False)
         extra = preset.extra or {}
         self.mp_attr.set_state(extra.get("mp_attr"))
         self.tl_attr.set_state(extra.get("tl_attr"))
+        self.mp_sort.blockSignals(True)
         sort_idx = self.mp_sort.findText(extra.get("mp_sort", MP_SORT_MODES[0]))
         self.mp_sort.setCurrentIndex(max(0, sort_idx))
+        self.mp_sort.blockSignals(False)
         self.tl_scope.blockSignals(True)
         self.tl_scope.setCurrentIndex(1 if extra.get("tl_scope") == SCOPE_SELECTED else 0)
         self.tl_scope.blockSignals(False)
+        for widget, key, default_val in (
+            (self.tl_include_audio, "tl_include_audio", False),
+            (self.tl_skip_non_media, "tl_skip_non_media", False),
+            (self.tl_skip_disabled, "tl_skip_disabled", False),
+            (self.tl_skip_locked, "tl_skip_locked", True),
+            (self.mp_changed_only, "show_changed_only", False),
+            (self.tl_changed_only, "show_changed_only", False),
+        ):
+            widget.blockSignals(True)
+            widget.setChecked(bool(extra.get(key, default_val)))
+            widget.blockSignals(False)
+        self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex(1 if preset.tab == TAB_TIMELINE else 0)
+        self.tabs.blockSignals(False)
         self._refresh_ops_list()
         self._refresh_mp(update=False)
         self._refresh_tl(update=False)
-        self._update_preview()
+        self._on_tab_changed()
         self._update_default_button()
 
     def _update_default_button(self):
@@ -2252,7 +2756,9 @@ class BatchRenameDialog(QDialog):
     def _on_op_type_changed(self, *_):
         ot = self.op_type_combo.currentText()
         self.search_container.setVisible(ot == OpType.SEARCH_REPLACE.value)
-        self.affix_container.setVisible(ot in (OpType.PREFIX.value, OpType.SUFFIX.value))
+        is_affix = ot in (OpType.PREFIX.value, OpType.SUFFIX.value)
+        self.affix_container.setVisible(is_affix)
+        self.affix_before_ext.setVisible(ot == OpType.SUFFIX.value)
         self.num_container.setVisible(ot == OpType.NUMBERING.value)
         self.case_container.setVisible(ot == OpType.CHANGE_CASE.value)
         self.clean_container.setVisible(ot == OpType.CLEAN_NAME.value)
@@ -2263,18 +2769,30 @@ class BatchRenameDialog(QDialog):
         self.position_label.setVisible(is_pos)
         self.remove_position.setVisible(is_pos)
         self.num_separator.setEnabled(self.num_placement.currentIndex() != 0)
+        place_key = PLACEMENT_LABELS[self.num_placement.currentIndex()][0]
+        self.num_before_ext.setVisible(place_key == PLACE_AFTER)
+        is_continue = (self.num_start_mode.currentIndex() == 1)
+        if is_continue:
+            self.num_count_over.blockSignals(True)
+            self.num_count_over.setCurrentIndex(0)
+            self.num_count_over.blockSignals(False)
+        self.num_count_over.setEnabled(not is_continue)
         self.builder_message.setText("")
 
     def _numbering_op_from_fields(self) -> RenameOp:
         op = RenameOp(op_type=OpType.NUMBERING)
         op.num_template = self.num_template.text() or NUMBER_TOKEN
         op.num_placement = PLACEMENT_LABELS[self.num_placement.currentIndex()][0]
+        op.num_before_ext = self.num_before_ext.isChecked() if op.num_placement == PLACE_AFTER else False
         op.num_separator = self.num_separator.text()
         op.num_padding = self.num_padding.value()
         op.num_increment = self.num_increment.value()
         op.num_start = self.num_start.value()
         op.num_start_mode = START_CONTINUE if self.num_start_mode.currentIndex() == 1 else START_AT
-        op.num_count_over = COUNT_TIMELINE if self.num_count_over.currentIndex() == 1 else COUNT_SHOWN
+        op.num_count_over = (
+            COUNT_SHOWN if op.num_start_mode == START_CONTINUE
+            else (COUNT_TIMELINE if self.num_count_over.currentIndex() == 1 else COUNT_SHOWN)
+        )
         return op
 
     def _build_op_from_fields(self) -> Optional[RenameOp]:
@@ -2298,13 +2816,17 @@ class BatchRenameDialog(QDialog):
                 self.builder_message.setText("The Find field is empty.")
                 return None
             if op.use_regex:
+                search_probe = re.sub(r"\{[A-Za-z0-9_]+\}", "X", op.search_text)
+                replace_probe = re.sub(r"\{[A-Za-z0-9_]+\}", "X", op.replace_text)
                 try:
-                    re.compile(op.search_text)
+                    rx = re.compile(search_probe)
+                    rx.sub(replace_probe, "X")
                 except re.error as e:
-                    self.builder_message.setText(f"Invalid regex: {e}")
+                    self.builder_message.setText(f"Invalid regex / replacement: {e}")
                     return None
         elif op_type in (OpType.PREFIX, OpType.SUFFIX):
             op.affix_text = self.affix_field.text()
+            op.affix_before_ext = self.affix_before_ext.isChecked() if op_type == OpType.SUFFIX else False
             if not op.affix_text:
                 self.builder_message.setText("The Text field is empty.")
                 return None
@@ -2314,6 +2836,7 @@ class BatchRenameDialog(QDialog):
         elif op_type == OpType.CLEAN_NAME:
             op.clean_extension = self.clean_ext.isChecked()
             op.clean_seq_range = self.clean_seq.isChecked()
+            op.clean_sanitize = self.clean_sanitize.isChecked()
         elif op_type in (OpType.REMOVE_START, OpType.REMOVE_END):
             op.remove_count = self.remove_count.value()
         elif op_type == OpType.REMOVE_POSITION:
@@ -2323,20 +2846,33 @@ class BatchRenameDialog(QDialog):
 
     def _on_next_free(self):
         op = self._numbering_op_from_fields()
+        if NUMBER_TOKEN not in op.num_template:
+            self.builder_message.setStyleSheet("color: #ff6b6b;")
+            self.builder_message.setText("The template needs {n} where the number goes.")
+            return
         op.num_start_mode = START_CONTINUE
         if self._tab() == TAB_TIMELINE:
             names = [i["name"] for i in self.tl_all]
         else:
             names = self._mp_names_for_continue()
         highest = highest_existing_number(op, names)
-        value = op.num_increment if highest is None else highest + op.num_increment
-        self.num_start.setValue(value)
-        self.num_start_mode.setCurrentIndex(0)
         where = "this timeline" if self._tab() == TAB_TIMELINE else "the Media Pool"
-        self.builder_message.setStyleSheet("color: #999999;")
-        self.builder_message.setText(
-            f"Highest existing on {where}: {highest}" if highest is not None
-            else f"No names on {where} match “{op.num_template}” yet.")
+        if highest is None:
+            self.builder_message.setStyleSheet("color: #999999;")
+            self.builder_message.setText(f"No names on {where} match “{op.num_template}” yet.")
+            return
+        raw_val = highest + op.num_increment
+        max_val = self.num_start.maximum()
+        clamped = min(raw_val, max_val)
+        self.num_start.setValue(clamped)
+        self.num_start_mode.setCurrentIndex(0)
+        if raw_val > max_val:
+            self.builder_message.setStyleSheet("color: #f0ad4e;")
+            self.builder_message.setText(
+                f"Highest on {where}: {highest}; next ({raw_val}) exceeded spinbox limit, clamped to {clamped}.")
+        else:
+            self.builder_message.setStyleSheet("color: #999999;")
+            self.builder_message.setText(f"Highest existing on {where}: {highest}")
 
     def _on_add_operation(self):
         self.builder_message.setStyleSheet("color: #ff6b6b;")
@@ -2361,12 +2897,14 @@ class BatchRenameDialog(QDialog):
         self.case_sensitive.setChecked(op.case_sensitive)
         self.use_regex.setChecked(op.use_regex)
         self.affix_field.setText(op.affix_text)
+        self.affix_before_ext.setChecked(op.affix_before_ext)
         self.remove_count.setValue(max(1, op.remove_count))
         self.remove_position.setValue(op.remove_position)
         self.num_template.setText(op.num_template)
         self.num_placement.setCurrentIndex(
             [k for k, _ in PLACEMENT_LABELS].index(op.num_placement)
             if op.num_placement in dict(PLACEMENT_LABELS) else 0)
+        self.num_before_ext.setChecked(op.num_before_ext)
         self.num_separator.setText(op.num_separator)
         self.num_padding.setValue(op.num_padding)
         self.num_increment.setValue(op.num_increment)
@@ -2379,6 +2917,7 @@ class BatchRenameDialog(QDialog):
         self.case_skip_ext.setChecked(op.case_skip_ext)
         self.clean_ext.setChecked(op.clean_extension)
         self.clean_seq.setChecked(op.clean_seq_range)
+        self.clean_sanitize.setChecked(op.clean_sanitize)
         self.add_op_btn.setText("Apply Edit")
         self.cancel_edit_btn.setEnabled(True)
         self._on_op_type_changed()
@@ -2405,6 +2944,8 @@ class BatchRenameDialog(QDialog):
         idx = self._get_selected_op_index()
         if idx is None or idx == 0:
             return
+        if self.editing_index is not None:
+            self._exit_edit_mode()
         self.operations[idx], self.operations[idx - 1] = (
             self.operations[idx - 1], self.operations[idx])
         self._refresh_ops_list()
@@ -2415,6 +2956,8 @@ class BatchRenameDialog(QDialog):
         idx = self._get_selected_op_index()
         if idx is None or idx >= len(self.operations) - 1:
             return
+        if self.editing_index is not None:
+            self._exit_edit_mode()
         self.operations[idx], self.operations[idx + 1] = (
             self.operations[idx + 1], self.operations[idx])
         self._refresh_ops_list()
@@ -2422,6 +2965,8 @@ class BatchRenameDialog(QDialog):
         self._update_preview()
 
     def _on_clear_operations(self):
+        if self.editing_index is not None:
+            self._exit_edit_mode()
         self.operations.clear()
         self._refresh_ops_list()
         self._update_preview()
@@ -2435,6 +2980,19 @@ class BatchRenameDialog(QDialog):
         if len(self.undo_stack) > MAX_UNDO:
             self.undo_stack.pop(0)
         self.undo_btn.setText(f"Undo Last ({len(self.undo_stack)})")
+        self.undo_btn.setToolTip(f"{record.description} (Ctrl+Z)")
+
+    def _verify_active_project(self) -> bool:
+        try:
+            cur = resolve.GetProjectManager().GetCurrentProject()  # noqa: F821
+            cur_id = _call(cur, "GetUniqueId") or _call(cur, "GetName")
+            own_id = _call(self.project, "GetUniqueId") or _call(self.project, "GetName")
+            if cur is None or (cur_id and own_id and cur_id != own_id):
+                self._status("Active Resolve project changed; reopen Batch Rename for the new project.", error=True)
+                return False
+        except Exception:
+            pass
+        return True
 
     def _fresh_tl_rows(self):
         """Re-read the timeline for a write. Returns (shown, all) or None."""
@@ -2464,6 +3022,8 @@ class BatchRenameDialog(QDialog):
         if not self.operations:
             self._status("Add an operation first.", error=True)
             return
+        if not self._verify_active_project():
+            return
         tab = self._tab()
         selected_uids = set(self._selected_uids(tab))
 
@@ -2474,8 +3034,19 @@ class BatchRenameDialog(QDialog):
             shown, all_items = fresh
             new_names = self._compute(tab, shown, all_items)
         else:
+            prev_folder = self.mp_folder_uid
+            prev_kind = self.mp_source_kind
+            prev_sel = set(self.mp_selected_uids)
             self._refresh_mp(update=False)
+            if (self.mp_source_kind != prev_kind
+                    or (prev_kind == "folder" and prev_folder and self.mp_folder_uid != prev_folder)
+                    or (prev_kind == "selection" and self.mp_selected_uids != prev_sel)):
+                self._update_preview()
+                self._status("Media Pool bin or selection changed since preview was built. "
+                             "Check the preview and press Rename again.", error=True)
+                return
             shown = self._mp_shown_from(self.mp_items)
+            all_items = self.mp_items
             new_names = self._compute(tab, shown)
 
         pairs = list(zip(shown, new_names))
@@ -2484,8 +3055,9 @@ class BatchRenameDialog(QDialog):
         if not pairs:
             self._status("Nothing to rename.", error=True)
             return
-        counts = Counter(new_names)
-        if any(c > 1 for c in counts.values()):
+        analysis = analyze_preview_names(shown, new_names, all_items=all_items,
+                                         operations=self.operations)
+        if analysis["collision_keys"]:
             print("WARNING: name collisions detected. Proceeding anyway.")
 
         record, failed = execute_rename(
@@ -2497,6 +3069,8 @@ class BatchRenameDialog(QDialog):
             if failed:
                 msg += f" ({failed} failed, see the console)"
             self._status(msg, error=bool(failed))
+            if tab == TAB_MEDIA_POOL:
+                self._tl_dirty = True
         else:
             self._status("No names changed." + (f" {failed} failed." if failed else ""),
                          error=bool(failed))
@@ -2504,9 +3078,12 @@ class BatchRenameDialog(QDialog):
         self._update_preview()
 
     def _on_restore(self):
+        if not self._verify_active_project():
+            return
         selected_uids = set(self._selected_uids(TAB_TIMELINE))
         fresh = self._fresh_tl_rows()
         if fresh is None:
+            self._update_preview()
             return
         shown, _ = fresh
         if selected_uids:
@@ -2514,6 +3091,7 @@ class BatchRenameDialog(QDialog):
         plan = restore_plan(shown)
         if not plan:
             self._status("Every clip in scope already has its Media Pool name.")
+            self._update_preview()
             return
         record, failed = execute_rename(plan, kind=TAB_TIMELINE, timeline_uid=self.tl_uid,
                                         timeline_name=self.tl_name, verb="Restored")
@@ -2521,6 +3099,8 @@ class BatchRenameDialog(QDialog):
             self._push_undo(record)
             self._status(record.description + (f" ({failed} failed)" if failed else ""),
                          error=bool(failed))
+        else:
+            self._status(f"Restore failed ({failed} clip(s), see the console).", error=True)
         self._refresh_tl(update=False)
         self._update_preview()
 
@@ -2528,9 +3108,13 @@ class BatchRenameDialog(QDialog):
         if not self.undo_stack:
             self._status("Nothing to undo.", error=True)
             return
+        if not self._verify_active_project():
+            return
         record = self.undo_stack.pop()
         reverted = execute_undo(record, self.project)
         self.undo_btn.setText(f"Undo Last ({len(self.undo_stack)})")
+        self.undo_btn.setToolTip(
+            f"{self.undo_stack[-1].description} (Ctrl+Z)" if self.undo_stack else "Nothing to undo (Ctrl+Z)")
         self._status(f"Undid “{record.description}”: reverted {reverted} of "
                      f"{len(record.mappings)}.", error=reverted < len(record.mappings))
         self._refresh_mp(update=False)
@@ -2554,6 +3138,11 @@ class BatchRenameDialog(QDialog):
             "tl_attr": self.tl_attr.state(),
             "mp_sort": self.mp_sort.currentText(),
             "tl_scope": SCOPE_SELECTED if self.tl_scope.currentIndex() == 1 else SCOPE_WHOLE,
+            "tl_include_audio": self.tl_include_audio.isChecked(),
+            "tl_skip_non_media": self.tl_skip_non_media.isChecked(),
+            "tl_skip_disabled": self.tl_skip_disabled.isChecked(),
+            "tl_skip_locked": self.tl_skip_locked.isChecked(),
+            "show_changed_only": self.mp_changed_only.isChecked(),
         }
         preset = RenamePreset(
             name=name, operations=[serialize_op(op) for op in self.operations],
@@ -2565,7 +3154,9 @@ class BatchRenameDialog(QDialog):
                 break
         else:
             self.presets.append(preset)
-        save_presets(self.presets)
+        if not save_presets(self.presets):
+            self._status("Failed to save presets to Fusion settings.", error=True)
+            return
         self._refresh_preset_combo()
         self.preset_combo.setCurrentIndex([p.name for p in self.presets].index(name))
         self._update_default_button()
@@ -2586,7 +3177,9 @@ class BatchRenameDialog(QDialog):
             self.default_preset = ""
             save_default_preset_name("")
         self.presets.pop(idx)
-        save_presets(self.presets)
+        if not save_presets(self.presets):
+            self._status("Failed to persist preset deletion.", error=True)
+            return
         self._refresh_preset_combo()
         self._update_default_button()
         self._status(f"Deleted preset: {name}")
@@ -2605,6 +3198,49 @@ class BatchRenameDialog(QDialog):
             save_default_preset_name(name)
             self._status(f"Default preset set to: {name}")
         self._update_default_button()
+
+    def _on_export_presets(self):
+        if not self.presets:
+            self._status("No presets to export.", error=True)
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Batch Rename Presets", "batch_rename_presets.json",
+            "JSON Files (*.json);;All Files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(presets_to_json(self.presets))
+            self._status(f"Exported {len(self.presets)} preset(s) to {path}")
+        except OSError as exc:
+            self._status(f"Failed to export presets: {exc}", error=True)
+
+    def _on_import_presets(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Batch Rename Presets", "",
+            "JSON Files (*.json);;All Files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                imported = presets_from_json(fh.read())
+        except OSError as exc:
+            self._status(f"Failed to read presets file: {exc}", error=True)
+            return
+        if not imported:
+            self._status("No valid presets found in JSON file.", error=True)
+            return
+        by_name = {p.name: i for i, p in enumerate(self.presets)}
+        for preset in imported:
+            if preset.name in by_name:
+                self.presets[by_name[preset.name]] = preset
+            else:
+                by_name[preset.name] = len(self.presets)
+                self.presets.append(preset)
+        save_presets(self.presets)
+        self._refresh_preset_combo()
+        self._update_default_button()
+        self._status(f"Imported {len(imported)} preset(s).")
 
 
 # ---------------------------------------------------------------------------
@@ -2635,7 +3271,9 @@ def main():
         sock = QLocalSocket()
         sock.connectToServer(_SOCKET_NAME)
         if sock.waitForConnected(200):
-            print("Batch Rename is already running.")
+            sock.write(b"RAISE\n")
+            sock.waitForBytesWritten(200)
+            print("Batch Rename is already running (raising existing window).")
             sock.disconnectFromServer()
             return
         sock.abort()
@@ -2645,23 +3283,42 @@ def main():
 
     print(f"=== Batch Rename v{SCRIPT_VERSION} loaded ===")
 
-    app = QApplication.instance()
-    standalone = app is None
-    if standalone:
-        app = QApplication(sys.argv)
+    try:
+        app = QApplication.instance()
+        standalone = app is None
+        if standalone:
+            app = QApplication(sys.argv)
 
-    dlg = BatchRenameDialog(project)
-    dlg.show()
+        dlg = BatchRenameDialog(project)
 
-    if standalone:
-        app.exec()
-    else:
-        # Resolve already has a Qt event loop — run as modal dialog
-        dlg.exec()
+        if _has_network and _instance_server is not None:
+            def _on_new_conn():
+                while _instance_server.hasPendingConnections():
+                    conn = _instance_server.nextPendingConnection()
+                    if conn is not None:
+                        conn.waitForReadyRead(100)
+                        conn.close()
+                        conn.deleteLater()
+                dlg.showNormal()
+                dlg.raise_()
+                dlg.activateWindow()
 
-    if _instance_server is not None:
-        _instance_server.close()
-        _instance_server = None
+            _instance_server.newConnection.connect(_on_new_conn)
+
+        if standalone:
+            dlg.show()
+            app.exec()
+        else:
+            # Resolve already has a Qt event loop — run non-modally via QEventLoop
+            dlg.setModal(False)
+            loop = QEventLoop(dlg)
+            dlg.finished.connect(loop.quit)
+            dlg.show()
+            loop.exec()
+    finally:
+        if _instance_server is not None:
+            _instance_server.close()
+            _instance_server = None
 
     print("=== Batch Rename closed ===")
 

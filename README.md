@@ -21,26 +21,21 @@ a `VERSIONS.txt` listing the version of every script in it.
 Cloning the repo into that same folder works just as well — it only additionally brings
 the test suite, which does nothing inside Resolve.
 
-## Create all Clips Timeline
-This script will create a Timeline with all used clips based on selection or bin.
-This script builds upon work done by [Thatcher Freeman](https://github.com/thatcherfreeman/resolve-scripts "Thatcher Freeman"), definetly check him out!
-- Custom sorting
-- Threshold to combine clips (eg. 25 frames would merge multiple edits of the same source that have a gap of less then 25 frames between them)
-- Option to mark multiple instances of the same source
-- Exclude Audio if you are only interested in the video
-- Option to Include clips that are disabled on the timeline
+## Generate All Clips Timeline PRO (v3.4)
+Creates (or updates) a master timeline containing every unique shot used across your selected source timelines, with handle merging, XML speed-ramp recovery, transition handle expansion, duplicate colour markers, and non-destructive Update Timeline reconciliation. Builds upon earlier conform work by [Thatcher Freeman](https://github.com/thatcherfreeman/resolve-scripts "Thatcher Freeman").
 
 ![grafik](https://github.com/user-attachments/assets/1388dbcd-ec09-4f14-9353-a3994669dbf1)
 
-### Python Version (Generate All Clips Timeline PRO.py)
-A full Python rewrite of the Lua script with improved retime handling and XML-based source range analysis.
+- **Source merging & sorting**: Merge repeated cuts of the same clip within a configurable frame threshold, sort by Source Name / Source Inpoint / Timeline Inpoint / Reel Name / None, optionally preserve source track layout, exclude audio (`Video Only`), include disabled clips, and add configurable **Pull Handles (Frames per side)** clamped to each clip's media bounds.
+- **`Current Bin` self-loop protection (3.4+)**: Running Create mode on *Current Bin* automatically skips existing managed All Clips timelines so they never feed back into themselves.
 - **Retime handling**: Correctly detects and handles retimed clips, reversed clips, and frame holds (freeze frames). All clips are normalized to forward-playing source ranges on the master timeline.
-- **XML retime analysis (2.8+)**: Optionally exports the source timeline to FCP 7 XML and reads the Time Remap curve, then widens each clip's source range to every frame its ramp actually touches. This matters because `GetSourceStartFrame`/`GetSourceEndFrame` can only express an in and an out, so a **negative speed ramp — one that runs past its out-point and reverses back — is under-reported by the API**, and those frames would be silently missing from a pull. Measured on a real ramp: the API reported source 0-3119 while the curve reached 8750, so 5631 frames were recovered. The range is scoped to the clip's own window into the curve and unioned with the API range, so it only ever widens. Before 2.8 this pass detected nothing at all — see the release notes for that history.
+- **XML retime analysis (2.8+)**: Optionally exports the source timeline to FCP 7 XML and reads the Time Remap curve, then widens each clip's source range to every frame its ramp actually touches. This matters because `GetSourceStartFrame`/`GetSourceEndFrame` can only express an in and an out, so a **negative speed ramp — one that runs past its out-point and reverses back — is under-reported by the API**, and those frames would be silently missing from a pull. Measured on a real ramp: the API reported source 0-3119 while the curve reached 8750, so 5631 frames were recovered. The range is scoped to the clip's own window into the curve and unioned with the API range, so it only ever widens.
 - **Distinct retime markers**: Red markers distinguish between "Frame Hold", "Non-Linear Retime", "Retimed Clip" (with speed percentage) and "Extreme Retime", with a note when the source was originally reversed. A whip past 400% gets the last of those: the percentage stops meaning anything at that speed, so the marker reports the source span instead (`31 source frames (1717-1747) played over roughly 5 timeline frames`).
-- **Transition handles (3.1+)**: A dissolve needs source frames beyond the cut, but the API's in and out describe only the cut. Each shot's range now includes the frames its transitions need, read from where each transition actually sits, so centred, start-on-edit and end-on-edit transitions all work: a 66-frame centred dissolve adds 33 frames to both shots it joins. Retimed shots are scaled by their speed, and a handle that runs past the start or end of the media is clamped and logged. Before 3.1 shots with dissolves came out too short to re-conform them. Update mode will now see such shots on older timelines as extended and grow them to match.
-- **Clean API calls**: Only API-recognized fields are passed to `AppendToTimeline`, preventing silent failures caused by extra metadata.
-- **Complete source ranges (2.3+)**: `AppendToTimeline`'s `endFrame` is *exclusive* — asking for `endFrame=E` places frames up to `E-1`. Every clip is now requested one frame past its last frame, so the range that lands is the range that was asked for, and freeze frames (a one-frame range, previously refused as zero-length) place correctly.
-- All features from the Lua version (sorting, merging, duplicate marking, audio removal) are fully preserved.
+- **Transition handles (3.1+)**: A dissolve needs source frames beyond the cut, but the API's in and out describe only the cut. Each shot's range now includes the frames its transitions need, read from where each transition actually sits, so centred, start-on-edit and end-on-edit transitions all work: a 66-frame centred dissolve adds 33 frames to both shots it joins. Retimed shots are scaled by their speed, and a handle that runs past the start or end of the media is clamped and logged.
+- **Clean API calls & Complete source ranges (2.3+)**: Passes only API-recognized fields to `AppendToTimeline` and requests the exclusive `endFrame` (`end + 1`), ensuring full clip ranges and 1-frame freeze holds place accurately, and restores colour versions using `LoadVersionByName` and 0-arg `GetCurrentVersion`.
+- **Smart UI defaults, persistent preferences & run summary (3.4+)**: Opening the dialog on an already-managed timeline automatically selects *Update Existing Timeline* and *Recorded in timeline* (and picks *Create* / *Current selection* on other timelines), remembers your last settings across sessions, and shows a scrollable summary dialog with **Save TXT...** and **Save CSV...** export after the run.
+
+*(The legacy Lua version `Generate All Clips Timeline.lua` has been removed; use `Generate All Clips Timeline PRO.py`.)*
 
 #### Update Timeline mode (2.0+)
 
@@ -103,23 +98,11 @@ version of the shot. *Update only: make room by* chooses how:
 In both, a shot at the very start of the timeline whose head grows never ends up
 starting before the timeline does.
 
-A full-range copy on the update track, with the original marked superseded, is
-now only the fallback for a clip that can be neither trimmed nor moved.
+A full-range copy on the update track (`superseded`), preserving state and copying grades via `CopyGrades` (3.4+), is now only the fallback for a clip that can be neither trimmed nor moved.
 
-Anything that cannot be trimmed falls back to the older behaviour: the clip is
-deleted and re-appended, and **a rebuilt clip loses its grade and its Fusion
-comps** — there is no way to read a grade back out. That happens on Resolve
-builds before 21.1.2, for retimed clips (their handles are not counted in source
-frames), and when Resolve refuses a trim. Its name, clip colour, flags, enabled
-state and your own markers *are* restored. On that path, clips carrying a Fusion
-comp or more than one colour version are skipped by default and flagged for
-manual attention; untick *skip clips with Fusion comps* to rebuild them anyway.
+Anything that cannot be trimmed falls back to the older behaviour: if rebuilding in place would delete the existing item, **a rebuilt clip loses its grade, extra versions and its Fusion comps** — there is no API to read them back out. That happens on Resolve builds before 21.1.2, for retimed clips (their handles are not counted in source frames), and when Resolve refuses a trim. Its name, clip colour, flags, enabled state and your own markers *are* restored. On that destructive path, clips carrying an active grade (`GetNodeGraph` / `GetCDL`), Fusion comp, or extra local/remote colour version are skipped by default and flagged for manual attention; untick *skip clips with grades, versions or Fusion comps* to rebuild them anyway.
 
-**Clips stacked exactly above a shot follow it (3.3+).** If you duplicate a shot
-to the track above and conform it to something else - a published plate, say -
-that clip is in no source timeline. With *keep clips stacked exactly above a
-shot in sync with it* on (the default), a clip on a higher track with the same
-timeline in and out as a shot is treated as belonging to that shot:
+**Clips stacked exactly above a shot follow it (3.3+).** If you duplicate a shot to the track above and conform it to something else - a published plate, say - that clip is in no source timeline. With *keep clips stacked exactly above a shot in sync with it* on (the default), a clip on a higher track with the same timeline in and out as a shot is treated as belonging to that shot:
 
 - it is not marked as no longer used,
 - when the shot gets longer or shorter it is trimmed by the same frames at the
@@ -129,8 +112,9 @@ timeline in and out as a shot is treated as belonging to that shot:
   It is then shorter than the shot, but the frames it has stay over the same
   frames of the shot, and later runs still recognise it from that marker.
 
-With *Move the clip up a track*, the shot ends up above its stacked clip, which
-is trimmed where it is.
+With *Move the clip up a track*, any stacked clip sitting below the lifted shot's
+new track also lifts above it (adding a track if needed) so it remains synced and
+stacked above the shot on future runs (3.4+).
 
 **A shot that got shorter leaves its gap.** Shortening never pulls later clips
 left; the timeline keeps the hole, on every track.
@@ -203,159 +187,77 @@ exists. Combined with dry run, a source you forgot to select is obvious before
 anything is written.
 
 ## Shot Naming
-The script will insert custom numbering into the "Shot" Metadata field. A shortcoming of Resolve is that theres no API access to set any custom timeline based values to a clip/event that can also be read via Tokens (eg. on the Deliver Page) so we are stuck with setting this data on a global/media bin level. This is problematic if you deal with source material that is used multiple times as the unique numbering can only be applied once and not for each instance.
-For each additional instance of a source clip, resolve will skip a count and add a marker to the clip in question containing the would be number.
-
-Once the script has run its course you could batch rename the clip events by selecting them and entering the Clip Attributes. There you would use any naming of your choice in combination with the %Shot token.
-
-If you are only using trims, duplicates shouldnt be of concern.
+- **Shot Numbering (`v1.6`)**: Inserts custom numbering into the global `"Shot"` Metadata field. When a source clip is used multiple times, duplicates skip a count and receive a marker containing the skipped shot number. Options include prefix, padding, increment, custom start / **Next free**, **Overwrite existing Shot metadata**, and **Skip disabled clips / tracks** (saved across runs). Once numbered, batch rename events via Clip Attributes using `%Shot`.
+- **Shot Numbering — Clip Name (`v1.3`, Resolve 20.2+)**: Uses `TimelineItem:SetName()` to apply sequential shot numbers directly to timeline clip names — each timeline instance is renamed independently without modifying source Media Pool items.
+  - Configurable prefix (default `SH_`), padding, and increment; option to append original clip name; option to strip known media extensions while preserving version suffixes like `.v002`
+  - **Start at a custom number** with cached **Next free** auto-detection (`SH_0120` → `130`), **Skip disabled clips / tracks**, and **Restore** back to Media Pool clip names
 
 ![grafik](https://github.com/user-attachments/assets/46afb03e-5933-418f-8643-7c8608643081)
 
-### Shot Numbering - Clip Name (Resolve 20.2+)
-An alternative approach that uses the `TimelineItem:SetName()` API introduced in DaVinci Resolve 20.2 to apply sequential shot numbers directly to the clip name on the timeline. Unlike the metadata-based version, each timeline instance is renamed independently — duplicate source clips are not an issue.
-- Configurable prefix (default: `SH_`), padding, and increment
-- Option to append the original clip name as a suffix
-- **Start at a custom number** mode: numbers the clips in scope (the selection, or the whole timeline) from a start number you choose. The start number defaults to the next free number — one increment past the highest number already on the timeline for the current prefix (e.g. `SH_0120` exists → `130`) — so newly added shots continue the sequence. It follows Prefix/Increment edits until you type your own value; **Next free** recalculates it.
-- Restore button to revert timeline clips back to their original Media Pool names
-- Does not modify the source Media Pool item
-
 ### Numbering only part of a timeline (Resolve 21.0.4+)
-Both Shot Numbering scripts can limit their scope to the clips you have selected on the timeline, via **Apply To > Selected clips only**. This needs `Timeline:GetSelectedClips()`, added in DaVinci Resolve 21.0.4; on older builds the control is disabled and behaviour is unchanged.
+Both Shot Numbering scripts can limit their scope to clips selected on the timeline via **Apply To > Selected clips only** (`Timeline:GetSelectedClips()` on Resolve 21.0.4+; disabled on older builds).
 
-When scoped, a **Numbering** control decides how the numbers are assigned:
+When **Selected clips only** is active and nothing (or no video clip) is selected, the script aborts safely with a warning instead of touching the whole timeline. **Clear Markers** and **Restore Names** follow the same selected scope.
 
-- **Keep full-timeline numbers** (default) — the whole timeline is numbered as usual, but only the selected clips are written to. A selected clip gets the same number a full run would have given it, so a partial pass stays consistent with the rest of the timeline.
-- **Renumber selection from the first number** — the selection is numbered from the start as though it were the entire timeline. Useful for an isolated section, but it can collide with numbers already in use elsewhere.
-
-Select your clips before pressing Run — the selection is read when the dialog closes, so you can also select them while the dialog is open. The Clear Markers and Restore Names buttons honour the same scope, so they never reach outside your selection.
+- **Keep full-timeline numbers** (default) — assigns each selected clip the same number a full-timeline pass would produce so partial runs stay aligned.
+- **Renumber selection from the first number** — numbers only the selected range sequentially from the start number.
 
 
-## Copy Clip to Nuke (Python)
-A unified Python rewrite that replaces both the old "Copy to Nuke Simple" and "Copy Clip and Settings to Nuke Python" Lua scripts. Copies the selected clip's file path, editorial data, and metadata to the clipboard in a Nuke-ready format.
+## Copy Clip to Nuke (`v1.4`, Python)
+Unified Python Nuke exporter that copies clip file paths, editorial ranges, frame rates, reel names, timecode, PAR, and retime metadata to the clipboard as ready-to-paste Python or TCL (`Read` → `ModifyMetaData` → `ShotSetup` group rebased to `1001 +/- handles`).
 
-Which clip it uses: the clip **selected on the timeline** (needs `Timeline:GetSelectedClips()`, DaVinci Resolve 21.0.4+), falling back to the clip under the playhead on older builds or when nothing is selected. If several video clips are selected, the one on the topmost track wins — the same clip the Viewer is showing. The console always prints which clip was chosen.
+Which clip(s) it exports: selected timeline video clips via `Timeline:GetSelectedClips()` (Resolve 21.0.4+), falling back to the clip under the playhead on older builds or empty selections. In single-clip mode the topmost selected video track wins; tick **Export all selected video clips** to build node chains for every selected video clip at once.
 
-Features a UI dialog with configurable settings:
-- **Output Mode**: Python (Script Editor) or TCL (Node Graph Paste)
+- **Output Mode**: Python (Script Editor) or TCL (Node Graph Paste) with proper TCL quoting/escaping
 - **Handles**: Configurable frame handles (default 12)
-- **Colorspace**: Dropdown presets (ARRI LogC4, LogC3, REDLog3G10, S-Log3, ACEScg, etc.) with a free-text field for custom values
-- **Format Name**: Name for the Nuke format entry (default "Plate")
-- **Set Project Settings**: Optionally sets Nuke project format, FPS, and frame range (Python mode only)
-- **Clear Existing Nodes**: Optional destructive clear of all nodes before setup (off by default)
+- **Colorspace**: Presets (ARRI LogC4, LogC3, REDLog3G10, S-Log3, ACEScg, etc.) or custom value
+- **Format Name** & **Name Nuke nodes from timeline clip name**
+- **Sequence detection**: Infers `####` padding strictly on image-sequence extensions while keeping video/MXF filenames intact
+- **Set Project Settings** (Python mode) & optional **Clear Existing Nodes**
+- Per-project settings persist across restarts
 
-Both modes create: Read node -> ModifyMetaData (reel name) -> ShotSetup group (frame range management, TimeOffset to rebase to frame 1001 +/- handles).
-
-Settings are remembered per-project across runs and even Resolve restarts.
-
-### Copy Clip to Nuke — Quick
-A companion script that skips the settings dialog entirely when settings have already been configured for the current project. On first use (no saved settings) it opens the full UI; after that it immediately copies to clipboard using the last-used settings. Use the main "Copy Clip to Nuke" script whenever you want to change settings.
+### Copy Clip to Nuke — Quick (`v1.2`)
+Runs immediately with the last saved settings for the current project without opening a dialog (locating `Copy Clip to Nuke.py` via Fusion's mapped `Scripts:` folders as well as standard Resolve script directories). Opens the full settings UI automatically on first use.
 
 
-## DCTL Report (Python, PySide6)
-Scans the currently-open project for every LUT and DCTL reference, resolves each against Resolve's standard LUT directories **and** any custom directories configured in **Preferences > General > LUT Locations**, and reports what is present and what is missing. The same scan lists every OFX plugin the project uses and flags the ones not installed on this machine.
+## DCTL Report (`v1.3`, Python, PySide6)
+Scans the currently open project — or standalone `.drp` / `.drt` files via **Scan File (.drp / .drt)...** — for every LUT and DCTL reference (plus nested `#include` headers), resolves each against Resolve's standard and custom LUT directories, reports what is present or missing, and checks every OFX plugin against Resolve's `OFXPluginCacheV2.xml` cache.
 
-- **DRP-based scanning**: Exports the project to a .drp file and decodes zstd-compressed body blobs to recover DCTL/LUT filenames — the only reliable way to extract OFX/ResolveFX parameters
-- **Scope modes**: Scan selected timelines only or all timelines in the project
-- **Plugin check**: Every OFX plugin used is checked against Resolve's own plugin cache (`OFXPluginCacheV2.xml`). Installed plugins are shown with their name, version and bundle path; missing ones can only be shown by identifier (e.g. `co.videovillage.filmbox3ofx`), since the readable name lives in the plugin itself. ResolveFX is listed as built-in. Installed does not mean licensed.
-- **Show Missing List**: Full expected paths of every missing file, selectable and copyable, followed by the identifiers of missing plugins
-- **Show Complete List**: Every referenced LUT/DCTL with the resolved path it is being read from, then every plugin used; missing entries are marked `(missing)`
-- **Copy Existing Files**: Copies every resolved LUT/DCTL into a destination folder, preserving parent directory structure (plugins are not copied)
-- **Export Full Report**: Writes a categorised .txt report of all references with status and source
-- Requires `zstandard` installed into Resolve's Python interpreter (usually just a `pip install zstandard`)
+- **DRP/DRT scanning**: Decodes zstd-compressed body blobs via `zstandard` (`pip install zstandard`), `pyzstd`, or Python 3.14's built-in `compression.zstd` module
+- **Scope modes**: Selected timelines, all timelines in project, or external `.drp` / `.drt` archive files
+- **Inline filterable table**: Filter all / found / missing entries inside the dialog with right-click path copy and reveal-in-Explorer support
+- **Refresh LUT List & Re-scan**: Calls `resolve.RefreshLUTList()` cleanly before re-scanning
+- **Show Missing List / Show Complete List / Copy Existing Files / Export Report**
 
-## Batch Rename (Python, PySide6)
-A batch renaming utility with Advanced Renamer-style composable operations and a live preview. Two tabs rename two different things, and each says so in a coloured banner:
+## Batch Rename (`v2.1`, Python, PySide6)
+Advanced Renamer-style batch renamer with composable operations, filters, presets, live collision preview, and multi-level undo across two tabs:
 
-- **Media Pool Clips** (blue) renames the **source clip** (`MediaPoolItem.SetName`). Its uses on timelines show the new name too, unless they were renamed on the timeline before.
-- **Timeline Clips** (orange) renames **clip instances on the current timeline only** (`TimelineItem.SetName`, DaVinci Resolve 20.2+). The Media Pool is not touched, and two uses of the same source can get different names. A renamed timeline clip keeps its own name from then on: it no longer follows Media Pool renames, and Resolve has no way to re-link it.
+- **Media Pool Clips** (blue) renames source clips (`MediaPoolItem.SetName`).
+- **Timeline Clips** (orange) renames timeline instances (`TimelineItem.SetName`, Resolve 20.2+), with optional **Include audio tracks**, **Skip titles/generators**, **Skip disabled clips**, and **Skip locked tracks** toggles and per-track filter checkboxes.
+- **Operations**: Search & Replace (plain text or regex), Add Prefix / Suffix (with **Before ext**), **Numbering** (templates like `SH_{n}`, **Before extension**, **Continue after highest existing**, **Next free**, **Count over: every clip on the timeline**), **Change Case** (keep extension option), **Clean Name** (strip extensions / Resolve `[start-end]` sequence ranges + **Trim whitespace & sanitize illegal filename chars**), and Remove N characters.
+- **Tokens**: `{date}`, `{time}`, `{year}`, `{month}`, `{day}`, `{hour}`, `{minute}`, `{second}`, `{bin}`, `{reel}`, `{scene}`, `{shot}`, `{take}`, `{tc}`, plus Timeline tab `{source}`, `{track}`, `{timeline}`.
+- **Filters & Preview**: Filter by clip colour, flag, marker presence/colour, clip type, subfolders, and **Show changed only**; export/import presets as JSON; 20-level undo and **Restore Media Pool Names**; active-project verification guard before writing.
 
-The operation pipeline, presets and undo are shared by both tabs. The Rename button takes the tab's colour and says what it will touch, e.g. *Rename 12 Timeline Clips (V1–V3)*.
+## Find Clip in Timelines (`v1.4`, Python)
+Searches every timeline in the current project for a clip selected in the Media Pool, on the timeline (`GetSelectedClips()`, Resolve 21.0.4+), or under the playhead (video or audio).
 
-- **Operations**: search & replace (plain text or regex), add prefix/suffix, **Numbering**, **Change Case**, **Clean Name**, remove N characters from start/end/position. Drag to reorder, toggle or delete per row
-- **Numbering**: a template such as `SH_{n}`, placed as the whole name or before/after it with a separator; padding, increment, and either a start number or **Continue after highest existing**, which finds the highest number the template already produced (on the whole timeline, or the whole Media Pool) and continues from it. *Next free* fills that number in. On the Timeline tab, *Count over: every clip on the timeline* gives a selected or filtered subset the numbers a full-timeline run would give it, like Shot Numbering's *Keep full-timeline numbers*. Every instance gets its own number, duplicates of a source included
-- **Change Case**: UPPERCASE, lowercase, Title Case (separators kept) or capitalise the first letter, optionally leaving the file extension alone
-- **Clean Name**: strip the file extension (`.mov`, `.R3D`; `.v002` is kept) and Resolve's sequence range (`_[0001-0100]`)
-- **Tokens**: `{date}`, `{time}`, `{year}`, `{month}`, `{day}`, `{hour}`, `{minute}`, `{second}` everywhere; on the Timeline tab also `{source}` (the Media Pool name, cleaned), `{track}` (e.g. `V2`) and `{timeline}`
-- **Filters** (both tabs): clip colour, flag colour, and markers (has / has none / has one of a colour). Media Pool tab: clip type and *Include Subfolders*. Timeline tab: video-track checkboxes
-- **Timeline scope**: *Whole timeline* or *Selected timeline clips only* (needs `Timeline.GetSelectedClips()`, DaVinci Resolve 21.0.4+). The selection is read on Refresh and again on Rename. With nothing selected it renames nothing rather than falling back to the whole timeline
-- **Media Pool order**: *Sort by* bin order, name or start TC. The preview order is the numbering order
-- **Restore Media Pool Names** (Timeline tab): sets the clips in scope back to their source clip's name. Undoable
-- **Live preview** with collision detection; select rows to rename only those, with the numbers the preview shows
-- **Undo history** (20 levels) for both tabs; timeline undo finds the clips by `GetUniqueId()` on the timeline they were renamed on, even after you switch timelines
-- **Presets** keep the pipeline, the tab, and each tab's filters, sort and scope. v1 presets still load
-- A rename that would leave a blank name is skipped
-
-## Find Clip in Timelines
-Searches every timeline in the current project for the selected clip and lists the timelines that use it. Run it with a clip selected in the Media Pool or on the active timeline.
-
-- **Source detection**, in priority order: the Media Pool selection, then the timeline selection (needs `Timeline:GetSelectedClips()`, DaVinci Resolve 21.0.4+), then the clip under the playhead. The Media Pool wins because a bin selection stays visible from every page, whereas a timeline selection only exists on Cut/Edit and can sit stale while you work in the bin — ctrl/cmd-click to deselect in the bin if you want the timeline to win. Audio clips are valid search targets. The popup and console both state which source was used
-- **Clickable results**: Double-click a timeline in the list to switch to it; the playhead jumps (best-effort) to the in-point of the clip's first occurrence on that timeline
-- **Multi-hit indicator**: Timelines containing more than one instance show a `(N×)` badge — the jump targets the first occurrence
-- **Drop-frame aware**: Playhead positioning handles 29.97 / 59.94 drop-frame timecode
-- **Stay-open popup**: The results window remains open after opening a timeline, so you can jump between multiple matches without re-running the script
-- Dark, Resolve-style UI built with tkinter — no extra dependencies
+- **Expandable occurrence tree**: Lists matching timelines with `(N×)` badges and expands individual timecode hits (`[TC]`) so double-clicking jumps directly to any occurrence (drop-frame aware for 29.97 / 59.94)
+- Stays open across jumps and shows clear warnings if no project is open or no clip is selected
 
 
-## Render Scaled Plates
-Queues every plate of the current timeline for rendering at a reduced resolution
-(proxies, a half-res set for a vendor, a 1080-high reference set) in
-**Individual Clips** mode, with the render preset of your choice. Only the output
-resolution and the target folder are overridden.
+## Render Scaled Plates (`v1.1`, Python)
+Queues every plate on the current timeline for rendering at scaled resolutions in **Individual Clips** mode (one generated timeline `<base>_<W>x<H>` in a `Render Timelines` bin per unique output resolution).
 
-- **Three rules**: scale to a height (default 2160), scale to a width (default
-  4096), or scale by a factor. For a factor, drag the slider (1.0 down to 0.0) or
-  type a value (`0.5` or `50%`); the two stay in step. Each rule remembers the
-  value you last used with it. The other dimension follows the plate's aspect,
-  and both are rounded to an even number.
-- **One render timeline per output resolution.** Under one rule, plates of
-  different sizes come out at different resolutions: height 1080 turns 4096x2160
-  into 2048x1080 but 3840x2160 into 1920x1080. So the plates are grouped by the
-  resolution they come out at, and each group gets a timeline named
-  `<base>_<W>x<H>` at that resolution, in a `Render Timelines` bin, with its own
-  render job.
-- **Never scales up** unless you tick *Allow upscaling*: a plate already smaller
-  than the target keeps its native size and lands in its own group.
-- **Clips**, with the same rules for every scale mode:
-  - *Selected clips*: the clips selected on the timeline (Resolve 21.0.4+), or
-    every enabled clip if nothing is selected. Resolve keeps a selection around
-    after edits (building a timeline by script leaves a clip selected too), so the
-    dialog says when only some clips are selected: "only the 1 SELECTED clip(s),
-    of 9 enabled".
-  - *All enabled clips*: every enabled video clip on an enabled track.
-  - *Enabled clips between In and Out*: every enabled video clip on an enabled
-    track that touches the timeline's In-Out range. A clip that crosses a mark
-    comes in whole, because a plate is the whole shot. With only one mark set,
-    the other side runs to the timeline's start or end; with none, nothing is taken.
-- **Source range**: each plate covers exactly the source frames the edit uses, with
-  no handles. Retimes are flattened to 100%. A reversed or constant-speed retime
-  covers every frame it plays, but a speed ramp that overshoots its out-point is
-  under-reported by Resolve's API. Run the edit through *Generate All Clips
-  Timeline PRO* with XML retime analysis first if that matters.
-- **Overlapping uses of one source merge** into a single plate (you can turn this off).
-- **Ungraded by default.** *Copy grades* copies each clip's grade onto its plate.
-- **File names**: from the render preset, or override them with the *Source name*
-  (the media file's name) or the *Clip name* (as named in the Media Pool, so shot
-  names from *Shot Numbering (Clip Name)* carry through). The override replaces
-  only the preset's custom name: its suffix and subfolder still apply, and a clip
-  name usually ends in the file's extension unless the clip was renamed.
-- **Output**: an optional target folder with a subfolder per resolution
-  (`.../1920x1080/`). Audio is left out unless *Export audio* is ticked. Queue only,
-  or queue and start rendering.
-- **Re-submit**: each render timeline records how it was made (metadata on its
-  Media Pool item, plus a Cream marker at its start). *Re-submit* mode lists every
-  one in the project, with its source and when it was last queued, and queues the
-  ones you select again, with any preset, without rebuilding them. When *Create*
-  meets a render timeline that already exists, it can re-use it, replace it, or
-  build a `_v2` alongside it.
-- **Dry run** prints the whole plan to the console and changes nothing.
-- **Summary window** at the end says how many render timelines were built and how
-  many jobs were queued and started, above the run's full log. Every job is
-  queued before anything renders, and one call then starts them all.
-- The last settings are remembered per user.
+- **Five scaling modes**: **Height**, **Width**, **Factor** (`0.5` or `50%`), **Longest edge**, and **Fit inside WxH** (with native size kept unless *Allow upscaling* is checked)
+- **PAR & Scaling**: Pixel aspect ratio handling (`square` / `preserve`) and input scaling (`scaleToFit` / `scaleToCrop`)
+- **Clip scopes**: *Selected clips* (reporting `selected of enabled`), *All enabled clips*, or *Enabled clips between In and Out*, plus inline track filtering and **Include transition handles**
+- **Conform extras**: Flattened forward ranges, source merge toggle, *Copy grades*, *Source name* / *Clip name* overrides, optional audio export with slip-retry cleanup, *No Data Burn-In*, **Pull sheet (CSV/JSON)** export, **Build timelines only (don't queue)**, **Dry run**, **Re-submit** mode for existing render timelines, and post-run summary dialog
 
-Plates with non-square pixels are fitted to a square-pixel timeline, so render one
-and check it first.
+
+## Additional Timeline Utilities (Lua)
+- **Copy Timeline Settings (`v1.2`)**: Copies timeline resolution, frame rate, and colour/conform settings (`useCustomSettings` applied first with automatic retry for order-dependent keys) from the active or selected source timeline to selected timelines, a target bin (optionally recursive), or all project timelines.
+- **Mark Duplicate Clips (`v1.3`)**: Scans the active timeline and colour-codes repeated source uses across all 16 Resolve marker colours, with options to match by **File Path** or **Media ID**, **Skip disabled clips / tracks**, clear prior duplicate markers, and remember preferences.
+- **Remove Audio (`v1.1`)**: Instant zero-dialog utility that deletes all audio clips (non-ripple) and removes extra audio tracks above `A1`, safely skipping any locked audio tracks.
 
 ## Future Features
 The nuke integration is in its infancy and I am contemplating making it a bit more robust and useful, maybe creating a script that will generate a project config file that handles all variables like, project resolution, handles and so on. You could theoretically also reference nukescript templates and generate nuke scripts out of Resolve.

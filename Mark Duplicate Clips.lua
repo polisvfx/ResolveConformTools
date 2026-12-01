@@ -19,202 +19,411 @@
 --
 --[[
 Timeline Duplicate Clip Marker - DaVinci Resolve Script
-Version: 1.2
+Version: 1.3
 
 This script scans the current timeline for duplicate clips (including image sequences)
 and marks them with colored markers to easily identify them.
 Each set of duplicates gets its own color for easy identification.
-Markers are placed at 25% of the clip's duration *within its visible range on the timeline*.
+Markers are placed at 25% of the clip's source range on the timeline and tagged
+so re-running cleanly replaces previous duplicate markers.
 ]]
 
--- Import the required modules
-local resolve = Resolve()
-local projectManager = resolve:GetProjectManager()
-local project = projectManager:GetCurrentProject()
-local mediaPool = project:GetMediaPool()
-local timeline = project:GetCurrentTimeline()
+local SCRIPT_VERSION = "1.3"
+local MARKER_CUSTOM_DATA = "RCT_DUP"
+local PREFS_KEY = "ResolveConformTools.MarkDuplicateClips"
 
--- Color palette for markers (using the documented marker colors)
+-- All 16 Resolve marker colors
 local colors = {
-    "Red", "Yellow", "Green", "Cyan", "Blue", "Purple", "Pink", "Fuchsia"
+    "Red", "Yellow", "Green", "Cyan", "Blue", "Purple", "Pink", "Fuchsia",
+    "Rose", "Lavender", "Sky", "Mint", "Lemon", "Sand", "Cocoa", "Cream"
 }
 
--- Function to determine if two clips are duplicates (Same as previous version 1.1)
-function areClipsDuplicates(clipInfo1, clipInfo2)
-    if not clipInfo1.mediaPoolItem or not clipInfo2.mediaPoolItem then
-        -- print("  Skipping comparison: One or both clips lack MediaPoolItem.") -- Less verbose
-        return false
-    end
-    if clipInfo1.mediaPoolItem == clipInfo2.mediaPoolItem then
-        if clipInfo1.clip:GetStart() ~= clipInfo2.clip:GetStart() or
-           clipInfo1.trackIndex ~= clipInfo2.trackIndex then
-             -- print("  Match found based on MediaPoolItem reference.") -- Less verbose
-            return true
-        end
-    end
-    -- Fallback check (less likely needed but safe)
-    local mediaId1 = clipInfo1.mediaPoolItem:GetMediaId()
-    local mediaId2 = clipInfo2.mediaPoolItem:GetMediaId()
-    if mediaId1 and mediaId2 and mediaId1 == mediaId2 and mediaId1 ~= "" then
-        if clipInfo1.clip:GetStart() ~= clipInfo2.clip:GetStart() or
-           clipInfo1.trackIndex ~= clipInfo2.trackIndex then
-            -- print("  Match found based on MediaID.") -- Less verbose
-            return true
-        end
-    end
-    return false
+local function getResolveHandle()
+    local res = (bmd and bmd.scriptapp and bmd.scriptapp("Resolve")) or (Resolve and Resolve())
+    return res
 end
 
+local function getActiveTimeline(project, fallbackTl)
+    local tl = nil
+    pcall(function() tl = project:GetCurrentTimeline() end)
+    return tl or fallbackTl
+end
 
--- Function to get all clips from the timeline (Same as previous version 1.1)
-function getAllClips()
+local function isTrackEnabled(tl, trackIndex)
+    local enabled = true
+    pcall(function()
+        local val = tl:GetIsTrackEnabled("video", trackIndex)
+        if val == false then enabled = false end
+    end)
+    return enabled
+end
+
+local function isClipEnabled(clip)
+    local enabled = true
+    pcall(function()
+        local val = clip:GetClipEnabled()
+        if val == false then enabled = false end
+    end)
+    return enabled
+end
+
+local function getGroupKey(clipInfo, matchByPath)
+    local mpi = clipInfo.mediaPoolItem
+    if matchByPath then
+        local fp = nil
+        pcall(function() fp = mpi:GetClipProperty("File Path") end)
+        if type(fp) == "string" and fp ~= "" then
+            return "fp:" .. fp:gsub("\\", "/"):lower()
+        end
+    end
+    local uid = nil
+    pcall(function() uid = mpi:GetUniqueId() end)
+    if uid ~= nil and uid ~= "" then
+        return "uid:" .. tostring(uid)
+    end
+    local mid = nil
+    pcall(function() mid = mpi:GetMediaId() end)
+    if mid ~= nil and mid ~= "" then
+        return "mid:" .. tostring(mid)
+    end
+    return "ref:" .. tostring(mpi)
+end
+
+local function getAllClips(tl, skipDisabled)
     local clipList = {}
-    if timeline then
-        local tracksCount = timeline:GetTrackCount("video")
-        print("Scanning " .. tracksCount .. " video tracks...")
+    if not tl then return clipList end
+    local tracksCount = tl:GetTrackCount("video") or 0
+    print("Scanning " .. tracksCount .. " video track(s)...")
 
-        for trackIndex = 1, tracksCount do
-            local clipsInTrack = timeline:GetItemListInTrack("video", trackIndex)
-            if clipsInTrack then
-                -- print("Track " .. trackIndex .. ": Found " .. #clipsInTrack .. " clips") -- Less verbose
-
-                for clipIndex, clip in ipairs(clipsInTrack) do
-                    local mediaPoolItem = clip:GetMediaPoolItem()
-                    if mediaPoolItem then
-                        local clipName = clip:GetName()
-                        table.insert(clipList, {
-                            clip = clip,
-                            mediaPoolItem = mediaPoolItem,
-                            startFrame = clip:GetStart(), -- Timeline start frame
-                            name = clipName,
-                            trackIndex = trackIndex
-                        })
-                    else
-                         -- Print only if verbose debugging is needed
-                         -- print("  Clip " .. clipIndex .. " on track " .. trackIndex .. " ('" .. clip:GetName() .."') has no associated Media Pool item. Skipping.")
+    for trackIndex = 1, tracksCount do
+        if skipDisabled and not isTrackEnabled(tl, trackIndex) then
+            -- Skip disabled video track
+        else
+            local clipsInTrack = tl:GetItemListInTrack("video", trackIndex)
+            if type(clipsInTrack) == "table" then
+                for _, clip in ipairs(clipsInTrack) do
+                    if not (skipDisabled and not isClipEnabled(clip)) then
+                        local mediaPoolItem = clip:GetMediaPoolItem()
+                        if mediaPoolItem then
+                            local sourceName = mediaPoolItem:GetName() or clip:GetName() or "Unnamed"
+                            table.insert(clipList, {
+                                clip = clip,
+                                mediaPoolItem = mediaPoolItem,
+                                startFrame = clip:GetStart() or 0,
+                                name = clip:GetName() or sourceName,
+                                sourceName = sourceName,
+                                trackIndex = trackIndex,
+                            })
+                        end
                     end
                 end
             end
         end
     end
+
+    table.sort(clipList, function(a, b)
+        if a.startFrame == b.startFrame then
+            return a.trackIndex < b.trackIndex
+        end
+        return a.startFrame < b.startFrame
+    end)
 
     print("Total valid clips collected for analysis: " .. #clipList)
     return clipList
 end
 
+local function isDuplicateMarker(info)
+    if type(info) ~= "table" then return false end
+    if info.customData == MARKER_CUSTOM_DATA then return true end
+    if type(info.name) == "string" and info.name:match("^Dup Set #%d+") then
+        return true
+    end
+    return false
+end
 
--- Main function to find and mark duplicates
-function findAndMarkDuplicates()
-    if not timeline then
+local function clearDuplicateMarkers(tl)
+    if not tl then return 0 end
+    local cleared = 0
+    local tracksCount = tl:GetTrackCount("video") or 0
+    for trackIndex = 1, tracksCount do
+        local clips = tl:GetItemListInTrack("video", trackIndex)
+        if type(clips) == "table" then
+            for _, clip in ipairs(clips) do
+                local markers = clip:GetMarkers()
+                if type(markers) == "table" then
+                    local clipHadDelete = false
+                    for frameId, info in pairs(markers) do
+                        if isDuplicateMarker(info) then
+                            if clip:DeleteMarkerAtFrame(frameId) then
+                                clipHadDelete = true
+                            end
+                        end
+                    end
+                    if clipHadDelete then
+                        cleared = cleared + 1
+                    end
+                end
+            end
+        end
+    end
+    return cleared
+end
+
+local function getClipSourceBounds(clip)
+    local s, e = nil, nil
+    pcall(function()
+        s = clip:GetSourceStartFrame()
+        e = clip:GetSourceEndFrame()
+    end)
+    if type(s) == "number" and type(e) == "number" then
+        return math.min(s, e), math.max(s, e)
+    end
+    local left, dur = nil, nil
+    pcall(function()
+        left = clip:GetLeftOffset()
+        dur = clip:GetDuration()
+    end)
+    if type(left) == "number" and type(dur) == "number" and dur > 0 then
+        return left, left + dur - 1
+    end
+    return nil, nil
+end
+
+local function pickFreeMarkerFrame(clip, lo, hi, ideal)
+    local markers = clip:GetMarkers()
+    if type(markers) ~= "table" then
+        return ideal
+    end
+    local occupied = {}
+    for f, _ in pairs(markers) do
+        occupied[math.floor(tonumber(f) or f)] = true
+    end
+    if not occupied[ideal] then
+        return ideal
+    end
+    local maxOffset = math.max(ideal - lo, hi - ideal)
+    for d = 1, maxOffset do
+        if ideal + d <= hi and not occupied[ideal + d] then
+            return ideal + d
+        end
+        if ideal - d >= lo and not occupied[ideal - d] then
+            return ideal - d
+        end
+    end
+    return ideal
+end
+
+local function loadPrefs(fusion)
+    local cfg = { skipDisabled = true, matchByPath = false, clearPrevious = true }
+    if not fusion then return cfg end
+    pcall(function()
+        local sd = fusion:GetData(PREFS_KEY .. ".skipDisabled")
+        if sd ~= nil then cfg.skipDisabled = (sd == true) end
+        local mp = fusion:GetData(PREFS_KEY .. ".matchByPath")
+        if mp ~= nil then cfg.matchByPath = (mp == true) end
+        local cp = fusion:GetData(PREFS_KEY .. ".clearPrevious")
+        if cp ~= nil then cfg.clearPrevious = (cp == true) end
+    end)
+    return cfg
+end
+
+local function savePrefs(fusion, cfg)
+    if not fusion then return end
+    pcall(function()
+        fusion:SetData(PREFS_KEY .. ".skipDisabled", cfg.skipDisabled)
+        fusion:SetData(PREFS_KEY .. ".matchByPath", cfg.matchByPath)
+        fusion:SetData(PREFS_KEY .. ".clearPrevious", cfg.clearPrevious)
+    end)
+end
+
+local function showConfigDialog(fusion, project, initialTl)
+    local fuObj = (fu ~= nil) and fu or fusion
+    if not fuObj or not fuObj.UIManager then
+        return loadPrefs(fusion)
+    end
+    local ui = fuObj.UIManager
+    local disp = bmd.UIDispatcher(ui)
+    local cfg = loadPrefs(fusion)
+    local result = nil
+
+    local win = disp:AddWindow({
+        WindowTitle = "Mark Duplicate Clips (v" .. SCRIPT_VERSION .. ")",
+        ID = "DupWin",
+        Geometry = { 100, 100, 440, 220 },
+        Spacing = 10,
+        ui:VGroup{
+            ID = "root",
+            ui:CheckBox{
+                ID = "SkipDisabled",
+                Text = "Skip disabled tracks and clips",
+                Checked = cfg.skipDisabled,
+            },
+            ui:CheckBox{
+                ID = "MatchByPath",
+                Text = "Match duplicates by source File Path (across separate bin imports)",
+                Checked = cfg.matchByPath,
+            },
+            ui:CheckBox{
+                ID = "ClearPrevious",
+                Text = "Replace previous duplicate markers before marking",
+                Checked = cfg.clearPrevious,
+            },
+            ui:VGap(8),
+            ui:Button{ ID = "ClearOnlyButton", Text = "Clear Duplicate Markers Now" },
+            ui:VGap(8),
+            ui:HGroup{
+                ui:Button{ ID = "CancelButton", Text = "Cancel" },
+                ui:Button{ ID = "RunButton", Text = "Mark Duplicates" },
+            },
+        },
+    })
+    local itm = win:GetItems()
+
+    function win.On.DupWin.Close(ev) result = nil; disp:ExitLoop() end
+    function win.On.CancelButton.Clicked(ev) result = nil; disp:ExitLoop() end
+    function win.On.RunButton.Clicked(ev)
+        cfg.skipDisabled = itm.SkipDisabled.Checked
+        cfg.matchByPath = itm.MatchByPath.Checked
+        cfg.clearPrevious = itm.ClearPrevious.Checked
+        savePrefs(fusion, cfg)
+        result = cfg
+        disp:ExitLoop()
+    end
+    function win.On.ClearOnlyButton.Clicked(ev)
+        local tl = getActiveTimeline(project, initialTl)
+        local cleared = clearDuplicateMarkers(tl)
+        itm.ClearOnlyButton.Text = string.format("Cleared Duplicate Markers (%d clip(s))", cleared)
+        print(string.format("Cleared duplicate markers from %d clip(s).", cleared))
+    end
+
+    win:Show()
+    disp:RunLoop()
+    win:Hide()
+    return result
+end
+
+local function findAndMarkDuplicates()
+    local resolve = getResolveHandle()
+    if resolve == nil then
+        print("Error: Unable to connect to DaVinci Resolve.")
+        return
+    end
+    local fusion = resolve:Fusion()
+    local projectManager = resolve:GetProjectManager()
+    if projectManager == nil then
+        print("Error: Unable to get Project Manager.")
+        return
+    end
+    local project = projectManager:GetCurrentProject()
+    if project == nil then
+        print("Error: No project is currently open.")
+        return
+    end
+    local initialTl = project:GetCurrentTimeline()
+    if initialTl == nil then
         print("ERROR: No timeline is open. Please open a timeline.")
         return
     end
 
-    local clips = getAllClips()
+    local cfg = showConfigDialog(fusion, project, initialTl)
+    if cfg == nil then
+        print("Operation canceled by user.")
+        return
+    end
+
+    local timeline = getActiveTimeline(project, initialTl)
+    if timeline == nil then
+        print("ERROR: No timeline is active.")
+        return
+    end
+
+    if cfg.clearPrevious then
+        local cleared = clearDuplicateMarkers(timeline)
+        if cleared > 0 then
+            print(string.format("Cleared previous duplicate markers from %d clip(s).", cleared))
+        end
+    end
+
+    local clips = getAllClips(timeline, cfg.skipDisabled)
     if #clips < 2 then
         print("Not enough clips found in the timeline to search for duplicates.")
         return
     end
 
-    print("Scanning for duplicates among " .. #clips .. " clips...")
+    print("Scanning for duplicates among " .. #clips .. " clip(s)...")
+    local groups = {}
+    local groupOrder = {}
+    for _, clipInfo in ipairs(clips) do
+        local key = getGroupKey(clipInfo, cfg.matchByPath)
+        if not groups[key] then
+            groups[key] = {}
+            table.insert(groupOrder, key)
+        end
+        table.insert(groups[key], clipInfo)
+    end
 
     local duplicateSets = {}
-    local processedIndices = {}
-
-    for i = 1, #clips do
-        if not processedIndices[i] then
-            local currentSet = nil
-            for j = i + 1, #clips do
-                if not processedIndices[j] then
-                    if areClipsDuplicates(clips[i], clips[j]) then
-                        if not currentSet then
-                            currentSet = { clips[i] }
-                            processedIndices[i] = true
-                        end
-                        table.insert(currentSet, clips[j])
-                        processedIndices[j] = true
-                    end
-                end
-            end
-            if currentSet then
-                table.insert(duplicateSets, currentSet)
-                -- print("Found duplicate set with " .. #currentSet .. " clips (Source: '" .. clips[i].name .."')") -- Less verbose
-            end
+    for _, key in ipairs(groupOrder) do
+        local bucket = groups[key]
+        if #bucket >= 2 then
+            table.insert(duplicateSets, bucket)
         end
     end
 
-    -- Mark duplicates with colors
     local totalMarkersAttempted = 0
     local totalMarkersSucceeded = 0
 
     if #duplicateSets > 0 then
-        print("\nMarking " .. #duplicateSets .. " duplicate sets...")
+        print("\nMarking " .. #duplicateSets .. " duplicate set(s)...")
         for setIndex, duplicateSet in ipairs(duplicateSets) do
             local colorIndex = (setIndex - 1) % #colors + 1
             local color = colors[colorIndex]
-
-            print(string.format("Marking Set #%d (%d clips) with Color: %s", setIndex, #duplicateSet, color))
+            print(string.format("Marking Set #%d (%d clips) with Color: %s",
+                setIndex, #duplicateSet, color))
 
             for i, clipInfo in ipairs(duplicateSet) do
-                local markerText = "Dup Set #" .. setIndex .. " (" .. i .. "/" .. #duplicateSet .. ")"
-                local markerNote = "Duplicate of source: " .. clipInfo.name
+                local markerText = string.format("Dup Set #%d (%d/%d)", setIndex, i, #duplicateSet)
+                local markerNote = "Duplicate of source: " .. clipInfo.sourceName
+                local lo, hi = getClipSourceBounds(clipInfo.clip)
 
-                -- *** CORRECTED MARKER PLACEMENT LOGIC ***
-                local timelineDuration = clipInfo.clip:GetDuration()
-                local sourceStartFrame = clipInfo.clip:GetLeftOffset() -- Start frame within the source media
-
-                if timelineDuration and sourceStartFrame and timelineDuration > 0 then
-                    -- Calculate the offset *within the timeline duration*
-                    local offsetInTimeline = math.floor(timelineDuration * 0.25)
-
-                    -- Calculate the target frame *relative to the source media start*
-                    local markerFrameId = sourceStartFrame + offsetInTimeline
-
-                    -- Add the marker using the calculated source frame ID
-                    -- AddMarker(frameId, colorName, name, note, duration)
-                    local success = clipInfo.clip:AddMarker(markerFrameId, color, markerText, markerNote, 1)
+                if lo ~= nil and hi ~= nil then
+                    local span = math.max(0, hi - lo)
+                    local ideal = lo + math.floor(span * 0.25)
+                    local markerFrameId = pickFreeMarkerFrame(clipInfo.clip, lo, hi, ideal)
+                    local success = clipInfo.clip:AddMarker(
+                        markerFrameId, color, markerText, markerNote, 1, MARKER_CUSTOM_DATA)
 
                     totalMarkersAttempted = totalMarkersAttempted + 1
-
                     if success then
                         totalMarkersSucceeded = totalMarkersSucceeded + 1
-                        print(string.format("  [%d/%d] Added marker to '%s' on T%d @ timeline %d (Source Frame: %d)",
-                                            i, #duplicateSet, clipInfo.name, clipInfo.trackIndex, clipInfo.clip:GetStart(), markerFrameId))
+                        print(string.format("  [%d/%d] Added marker to '%s' on V%d @ timeline %d (Source Frame: %d)",
+                            i, #duplicateSet, clipInfo.name, clipInfo.trackIndex,
+                            clipInfo.startFrame, markerFrameId))
                     else
-                        print(string.format("  [%d/%d] FAILED to add marker to '%s' on T%d @ timeline %d (Target Source Frame: %d)",
-                                            i, #duplicateSet, clipInfo.name, clipInfo.trackIndex, clipInfo.clip:GetStart(), markerFrameId))
+                        print(string.format("  [%d/%d] FAILED to add marker to '%s' on V%d @ timeline %d (Target Source Frame: %d)",
+                            i, #duplicateSet, clipInfo.name, clipInfo.trackIndex,
+                            clipInfo.startFrame, markerFrameId))
                     end
-                elseif not timelineDuration or timelineDuration <= 0 then
-                     print(string.format("  [%d/%d] Skipped marker for '%s' on T%d (0 or invalid duration: %s)",
-                                        i, #duplicateSet, clipInfo.name, clipInfo.trackIndex, tostring(timelineDuration)))
-                elseif not sourceStartFrame then
-                     print(string.format("  [%d/%d] Skipped marker for '%s' on T%d (Could not get source start frame)",
-                                        i, #duplicateSet, clipInfo.name, clipInfo.trackIndex))
+                else
+                    print(string.format("  [%d/%d] Skipped marker for '%s' on V%d (Could not read source bounds)",
+                        i, #duplicateSet, clipInfo.name, clipInfo.trackIndex))
                 end
             end
         end
 
-        -- Show final results
         print("\n--- Summary ---")
-        print("Found " .. #duplicateSets .. " sets of duplicate clips.")
-        print("Attempted to add " .. totalMarkersAttempted .. " markers.")
-        print("Successfully added " .. totalMarkersSucceeded .. " markers.")
-
+        print("Found " .. #duplicateSets .. " set(s) of duplicate clips.")
+        print("Attempted to add " .. totalMarkersAttempted .. " marker(s).")
+        print("Successfully added " .. totalMarkersSucceeded .. " marker(s).")
         if totalMarkersSucceeded < totalMarkersAttempted then
-            print("WARNING: Some markers could not be added. This might indicate issues like locked tracks, markers outside the valid source frame range, or other timeline problems.")
+            print("WARNING: Some markers could not be added (check locked tracks or occupied source frames).")
         end
-         if totalMarkersSucceeded == 0 and totalMarkersAttempted > 0 then
-             print("ERROR: Failed to add any markers. Please check track locks, script permissions, and ensure clips have valid source ranges.")
-         end
-
     else
         print("\n--- Summary ---")
         print("No duplicate clips were found in the timeline.")
-        print("(Checked based on underlying Media Pool source items)")
     end
 end
 
--- Run the main function
-print("--- Starting Timeline Duplicate Clip Marker Script (v1.2) ---")
+print("--- Starting Timeline Duplicate Clip Marker Script (v" .. SCRIPT_VERSION .. ") ---")
 findAndMarkDuplicates()
 print("--- Script Finished ---")

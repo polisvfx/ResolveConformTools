@@ -44,7 +44,7 @@ os.environ.setdefault(
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO, "Render Scaled Plates.py")
-PROBE_PROJECT = "RCT_RenderPlates_PROBE"
+PROBE_PROJECT = f"RCT_RenderPlates_PROBE_{os.getpid()}"
 
 
 def load_script():
@@ -114,6 +114,7 @@ for size in SIZES:
                     "-profile:v", "0", os.path.join(media_dir, f"plate_{size}.mov")],
                    check=True)
 
+pm.SaveProject()
 if PROBE_PROJECT in (pm.GetProjectListInCurrentFolder() or []):
     pm.DeleteProject(PROBE_PROJECT)
 project = pm.CreateProject(PROBE_PROJECT)
@@ -149,7 +150,9 @@ try:
             "start_render": False, "naming": "source"}
 
     print("\n--- create ---")
-    entries = rsp["run_create"](project, opts)
+    created = rsp["run_create"](project, opts)
+    entries = created["entries"]
+    check("no failed plate builds", created["failed_builds"], 0)
     names = sorted(rsp["tl_name"](tl) for tl, _ in entries)
     check("one render timeline per output resolution",
           names, ["Probe_1920x1080", "Probe_2048x1080", "Probe_2048x858"])
@@ -173,7 +176,7 @@ try:
     check("found again by manifest", len(rsp["find_render_timelines"](project)), 3)
 
     print("\n--- queue + render ---")
-    jobs = rsp["run_queue"](project, entries, opts)
+    jobs, _started = rsp["run_queue"](project, entries, opts)
     check("one job per render timeline", len(jobs), 3)
     joblist = {j["JobId"]: j for j in project.GetRenderJobList()}
     for jid in jobs:
@@ -204,7 +207,7 @@ try:
     found = rsp["find_render_timelines"](project)
     check("every render timeline records when it was queued",
           all(m.get("last_queued_utc") for _, m in found), True)
-    jobs2 = rsp["run_queue"](project, found, dict(opts, preset="H.264 Master"))
+    jobs2, _started2 = rsp["run_queue"](project, found, dict(opts, preset="H.264 Master"))
     check("re-submit queues again", len(jobs2), 3)
     check("re-submit builds nothing", project.GetTimelineCount(), count_before)
     check("and remembers the new preset",
@@ -213,7 +216,7 @@ try:
 
     print("\n--- create again, policies ---")
     project.SetCurrentTimeline(src)
-    again = rsp["run_create"](project, opts)
+    again = rsp["run_create"](project, opts)["entries"]
     check("reuse: nothing new built", project.GetTimelineCount(), count_before)
     check("reuse: all three handed on to the queue", len(again), 3)
     rsp["run_create"](project, dict(opts, existing="new"))

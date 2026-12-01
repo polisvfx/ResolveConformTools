@@ -12,6 +12,7 @@ Two halves:
 
 import ast
 import os
+import re
 import sys
 
 def _repo_root():
@@ -36,7 +37,8 @@ def _repo_root():
 REPO = _repo_root()
 SCRIPT = os.path.join(REPO, "Find Clip in Timelines.py")
 WANTED = ["_as_list", "get_media_pool_selection", "get_timeline_selection",
-          "_earliest_media_pool_item", "get_target_clip"]
+          "_earliest_media_pool_item", "get_target_clip",
+          "find_timelines_for_clip", "parse_fps_and_df", "frames_to_timecode"]
 
 
 def extract(path, names):
@@ -49,7 +51,7 @@ def extract(path, names):
     missing = set(names) - found
     if missing:
         raise SystemExit(f"not found in source: {sorted(missing)}")
-    ns = {"print": print}
+    ns = {"print": print, "re": re}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), path, "exec"), ns)
     for n in nodes:
         print(f"  extracted {n.name}()  lines {n.lineno}-{n.end_lineno}")
@@ -58,6 +60,8 @@ def extract(path, names):
 
 ns = extract(SCRIPT, WANTED)
 get_target_clip = ns["get_target_clip"]
+find_timelines_for_clip = ns["find_timelines_for_clip"]
+frames_to_timecode = ns["frames_to_timecode"]
 
 # ---------------------------------------------------------------------------
 # Part 1 - stubs
@@ -203,6 +207,94 @@ ok = got is None and "nothing selected" in lbl.lower()
 print(f"  [{'ok  ' if ok else 'FAIL'}] no timeline at all -> (None, reason)")
 if not ok:
     fails.append("no timeline")
+
+print("\n--- find_timelines_for_clip hit sorting & frames_to_timecode ---")
+
+
+class SearchMPI:
+    def __init__(self, uid):
+        self._uid = uid
+
+    def GetUniqueId(self):
+        return self._uid
+
+
+class SearchItem:
+    def __init__(self, mpi, start):
+        self._mpi, self._start = mpi, start
+
+    def GetMediaPoolItem(self):
+        return self._mpi
+
+    def GetStart(self):
+        return self._start
+
+
+class SearchTL:
+    def __init__(self, name, video_tracks, audio_tracks=None):
+        self._name = name
+        self._v = video_tracks
+        self._a = audio_tracks or []
+
+    def GetName(self):
+        return self._name
+
+    def GetTrackCount(self, tt):
+        return len(self._v) if tt == "video" else len(self._a)
+
+    def GetItemListInTrack(self, tt, idx):
+        tracks = self._v if tt == "video" else self._a
+        return tracks[idx - 1]
+
+
+class SearchProj:
+    def __init__(self, tls):
+        self._tls = tls
+
+    def GetTimelineCount(self):
+        return len(self._tls)
+
+    def GetTimelineByIndex(self, idx):
+        return self._tls[idx - 1]
+
+
+target_mpi = SearchMPI("target-uid-1")
+other_mpi = SearchMPI("other-uid-2")
+# V2 has earlier hit (500) than V1 (900); audio has hit at 500 too (video wins tie)
+tl_multi = SearchTL(
+    "Edit_V2",
+    video_tracks=[
+        [SearchItem(other_mpi, 100), SearchItem(target_mpi, 900)],
+        [SearchItem(target_mpi, 500)],
+    ],
+    audio_tracks=[[SearchItem(target_mpi, 500)]],
+)
+search_res = find_timelines_for_clip(SearchProj([tl_multi]), "target-uid-1")
+ok_sort = (
+    len(search_res) == 1
+    and [h["start_frame"] for h in search_res[0]["hits"]] == [500, 500, 900]
+    and search_res[0]["hits"][0]["track_type"] == "video"
+    and search_res[0]["hits"][0]["track"] == 2
+)
+print(f"  [{'ok  ' if ok_sort else 'FAIL'}] hits sorted chronologically with video before audio")
+if not ok_sort:
+    fails.append("hits sort order")
+
+ok_empty_id = (find_timelines_for_clip(SearchProj([tl_multi]), "") == [])
+print(f"  [{'ok  ' if ok_empty_id else 'FAIL'}] empty target_id returns [] safely")
+if not ok_empty_id:
+    fails.append("empty target_id")
+
+tc_checks = [
+    ("25fps NDF 90000 -> 01:00:00:00", frames_to_timecode(90000, 25, False), "01:00:00:00"),
+    ("29.97 DF string frame 1800 -> 00:01:00;02", frames_to_timecode(1800, "29.97 DF", False), "00:01:00;02"),
+    ("negative frame -> None", frames_to_timecode(-5, 25, False), None),
+]
+for label, got_tc, want_tc in tc_checks:
+    ok_tc = (got_tc == want_tc)
+    print(f"  [{'ok  ' if ok_tc else 'FAIL'}] {label} -> {got_tc!r}")
+    if not ok_tc:
+        fails.append(label)
 
 # ---------------------------------------------------------------------------
 # Part 2 - live smoke test

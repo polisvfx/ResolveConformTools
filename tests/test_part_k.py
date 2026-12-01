@@ -15,6 +15,7 @@ v1 preset.
 """
 
 import ast
+import json
 import os
 import sys
 import types
@@ -94,9 +95,12 @@ def plain(*ns):
 # ---------------------------------------------------------------------------
 
 class MPI:
-    def __init__(self, name, uid=None, color="", flags=(), markers=None):
+    def __init__(self, name, uid=None, color="", flags=(), markers=None,
+                 reel="", scene="", shot="", take="", start_tc=""):
         self.name, self.uid, self.color = name, uid or "mpi-" + name, color
         self.flags, self.markers = list(flags), markers or {}
+        self.reel, self.scene, self.shot, self.take = reel, scene, shot, take
+        self.start_tc = start_tc
         self.set_calls = []
 
     def GetName(self): return self.name
@@ -106,7 +110,14 @@ class MPI:
         self.set_calls.append(n)
         self.name = n
         return True
-    def GetClipProperty(self, key): return {"Type": "Video"}.get(key)
+    def GetClipProperty(self, key):
+        return {
+            "Type": "Video",
+            "Reel Name": self.reel,
+            "Start TC": self.start_tc,
+        }.get(key)
+    def GetMetadata(self, key):
+        return {"Scene": self.scene, "Shot": self.shot, "Take": self.take}.get(key, "")
     def GetClipColor(self): return self.color
     def GetFlagList(self): return self.flags
     def GetMarkers(self): return self.markers
@@ -114,11 +125,13 @@ class MPI:
 
 class TItem:
     def __init__(self, uid, mpi, start, track_type="video", track=1, name=None,
-                 color="", flags=(), markers=None, has_setname=True):
+                 color="", flags=(), markers=None, has_setname=True,
+                 enabled=True, item_type="video"):
         self.uid, self.mpi, self.start = uid, mpi, start
         self.name = name if name is not None else (mpi.GetName() if mpi else "Title")
         self.track_type, self.track = track_type, track
         self.color, self.flags, self.markers = color, list(flags), markers or {}
+        self.enabled, self.item_type = enabled, item_type
         self.set_calls = []
         if not has_setname:
             self.SetName = None  # the bridge returns None for unknown methods
@@ -135,17 +148,29 @@ class TItem:
     def GetFlagList(self): return self.flags
     def GetMarkers(self): return self.markers
     def GetTrackTypeAndIndex(self): return [self.track_type, self.track]
+    def GetClipEnabled(self): return self.enabled
+    def GetType(self): return self.item_type
 
 
 class Timeline:
-    def __init__(self, tracks, name="Edit_v3", uid="tl-1", selection=None):
+    def __init__(self, tracks, name="Edit_v3", uid="tl-1", selection=None,
+                 audio_tracks=None, disabled_tracks=(), locked_tracks=(), track_names=None):
         self.tracks, self.name, self.uid, self.selection = tracks, name, uid, selection
+        self.audio_tracks = audio_tracks or []
+        self.disabled_tracks = set(disabled_tracks)
+        self.locked_tracks = set(locked_tracks)
+        self.track_names = track_names or {}
 
     def GetName(self): return self.name
     def GetUniqueId(self): return self.uid
-    def GetTrackCount(self, kind): return len(self.tracks) if kind == "video" else 0
-    def GetItemListInTrack(self, kind, idx): return self.tracks[idx - 1]
+    def GetTrackCount(self, kind):
+        return len(self.audio_tracks) if kind == "audio" else (len(self.tracks) if kind == "video" else 0)
+    def GetItemListInTrack(self, kind, idx):
+        return self.audio_tracks[idx - 1] if kind == "audio" else self.tracks[idx - 1]
     def GetSelectedClips(self): return self.selection
+    def GetIsTrackEnabled(self, kind, idx): return (kind, idx) not in self.disabled_tracks
+    def GetIsTrackLocked(self, kind, idx): return (kind, idx) in self.locked_tracks
+    def GetTrackName(self, kind, idx): return self.track_names.get((kind, idx), "")
 
 
 class Project:
@@ -251,7 +276,7 @@ for raw, want in [
 ]:
     check(f"clean_name {raw!r}", br.clean_name(raw), want)
 check("clean_name extension only", br.clean_name("p_[01-10].exr", True, False), "p_[01-10]")
-check("clean_name range only", br.clean_name("p_[01-10].exr", False, True), "p_[01-10].exr")
+check("clean_name range only keeps extension", br.clean_name("p_[01-10].exr", False, True), "p.exr")
 check("Clean Name op in a pipeline",
       names(plain("plate_[0001-0100].exr"), [RenameOp(OpType.CLEAN_NAME)]), ["plate"])
 
@@ -484,6 +509,174 @@ check("timecode 23.976 counts at 24", br.frames_to_tc(86400 + 23, 23.976), "01:0
 check("drop-frame minute boundary", br.frames_to_tc(1800, 29.97, True), "00:01:00;02")
 check("drop-frame ten-minute boundary", br.frames_to_tc(17982, 29.97, True), "00:10:00;00")
 check("drop-frame one hour", br.frames_to_tc(107892, 29.97, True), "01:00:00;00")
+
+# ---------------------------------------------------------------------------
+# v2.1 regression & Phase 2 tests
+# ---------------------------------------------------------------------------
+
+with open(SCRIPT, encoding="utf-8") as _fh:
+    _hdr = _fh.read(2000)
+check("Version header matches SCRIPT_VERSION",
+      f"Version: {br.SCRIPT_VERSION}" in _hdr, True)
+
+# Dot-suffix preservation & clean_name sanitize
+for raw in ("shot.v01a", "shot.final", "shot.draft", "shot.comp"):
+    check(f"clean_name preserves {raw}", br.clean_name(raw), raw)
+check("clean_name sanitize replaces unsafe chars and trims while keeping ext",
+      br.clean_name("  SH_01:take/2*?.mov ", False, True, sanitize=True),
+      "SH_01_take_2__.mov")
+
+# Single-pass expand_tokens & regex token escaping
+check("expand_tokens is single-pass",
+      br.expand_tokens("{source}_X", NOW, {"{source}": "clip_{date}"}),
+      "clip_{date}_X")
+check("SEARCH_REPLACE regex escapes regex metacharacters from expanded tokens",
+      names([{"name": "A.B_01.mov", "uid": "u", "tokens": {"{source}": "A.B"}}],
+            [RenameOp(OpType.SEARCH_REPLACE, search_text="^{source}",
+                      replace_text="Z", use_regex=True)]),
+      ["Z_01.mov"])
+check("SEARCH_REPLACE ignores empty expanded search in case-insensitive and regex modes",
+      [names([{"name": "clip", "uid": "u", "tokens": {"{reel}": ""}}],
+             [RenameOp(OpType.SEARCH_REPLACE, search_text="{reel}", replace_text="X",
+                       case_sensitive=False)]),
+       names([{"name": "clip", "uid": "u", "tokens": {"{reel}": ""}}],
+             [RenameOp(OpType.SEARCH_REPLACE, search_text="{reel}", replace_text="X",
+                       use_regex=True)])],
+      [["clip"], ["clip"]])
+
+# Continue + COUNT_TIMELINE no double-count & REMOVE_END boundary
+check("Continue + COUNT_TIMELINE uses shown index rather than full_index",
+      names(subset, [num(num_template="SH_{n}", num_start_mode="continue",
+                         num_count_over="timeline")],
+            all_names=["SH_0040"], full_index_of=full_index_of),
+      ["SH_0050", "SH_0060"])
+check("REMOVE_END removes entire name when remove_count >= len(name)",
+      [br.apply_pipeline("ABC", [RenameOp(OpType.REMOVE_END, remove_count=3)], NOW),
+       br.apply_pipeline("ABC", [RenameOp(OpType.REMOVE_END, remove_count=10)], NOW)],
+      ["", ""])
+
+# Before extension toggles
+check("Suffix before extension",
+      names(plain("clip.mov", "noext"),
+            [RenameOp(OpType.SUFFIX, affix_text="_v01", affix_before_ext=True)]),
+      ["clip_v01.mov", "noext_v01"])
+check("Numbering after name before extension & Continue matching before ext",
+      names(plain("shot.exr"),
+            [num(num_placement="after", num_before_ext=True, num_template="v{n}",
+                 num_padding=2, num_increment=1, num_start_mode="continue")],
+            all_names=["other_v03.exr"]),
+      ["shot_v04.exr"])
+
+# Two-pass undo_lookup (missing UID entry cannot steal UID-matched item)
+dup2 = [{"uid": "uid:1", "name": "SH"}, {"uid": "uid:2", "name": "SH"}]
+check("undo_lookup two-pass prevents name fallback stealing another mapping's UID item",
+      [(i["uid"], old) for i, old in br.undo_lookup(
+          dup2, [("missing-uid", "oldA", "SH"), ("uid:2", "oldB", "SH")])],
+      [("uid:1", "oldA"), ("uid:2", "oldB")])
+
+# Empty UID guard in find_timeline_by_uid
+empty_uid_tl = Timeline([], name="Blank", uid="")
+check("find_timeline_by_uid refuses empty uid",
+      br.find_timeline_by_uid(Project([empty_uid_tl], current=empty_uid_tl), ""),
+      None)
+
+# Geometric UID distinguishes tracks
+g_v1 = TItem("", MPI("A.mov"), 10, track_type="video", track=1)
+g_v2 = TItem("", MPI("A.mov"), 10, track_type="video", track=2)
+check("timeline_item_uid geometric fallback includes track",
+      br.timeline_item_uid(g_v1) != br.timeline_item_uid(g_v2), True)
+
+# Conform tokens + timeline safety/audio filters + transition skip
+meta_mpi = MPI("CamA_001.mxf", reel="A001", scene="12A", shot="SH010", take="3", start_tc="01:00:00:00")
+tr_item = TItem("tr1", None, 95, item_type="transition")
+title_item = TItem("t1", None, 100, track=1, name="Lower Third")
+dis_item = TItem("d1", meta_mpi, 110, track=1, enabled=False)
+locked_item = TItem("l1", meta_mpi, 120, track=2)
+aud_item = TItem("a1", meta_mpi, 100, track_type="audio", track=1)
+ok_vid = TItem("v1", meta_mpi, 100, track=1)
+tl_adv = Timeline([[tr_item, title_item, dis_item, ok_vid], [locked_item]],
+                  audio_tracks=[[aud_item]],
+                  locked_tracks={("video", 2)},
+                  track_names={("video", 1): "Main Vid", ("audio", 1): "Sync Aud"})
+adv_items = br.get_timeline_items(tl_adv, include_audio=True, with_meta_tokens=True, fps=25.0)
+check("transitions skipped and video+audio items collected",
+      [i["type_label"] for i in adv_items], ["V1", "V1", "A1", "V1", "V2"])
+toks_ok = next(i for i in adv_items if i["uid"] == "uid:v1")["tokens"]
+check("conform tokens populated on timeline item",
+      (toks_ok["{reel}"], toks_ok["{scene}"], toks_ok["{shot}"], toks_ok["{take}"],
+       toks_ok["{track_name}"], toks_ok["{ext}"], toks_ok["{source_raw}"], toks_ok["{tc}"]),
+      ("A001", "12A", "SH010", "3", "Main Vid", ".mxf", "CamA_001.mxf", "00-00-04-00"))
+safe_items = br.filter_timeline_items(adv_items, None, br.DEFAULT_ATTR_FILTERS,
+                                      skip_non_media=True, skip_disabled=True, skip_locked=True)
+check("timeline safety filters skip titles, disabled clips, locked tracks",
+      [i["uid"] for i in safe_items], ["uid:v1", "uid:a1"])
+
+# Selection + subfolders in get_selected_media_pool_items
+class BinStub:
+    def __init__(self, name, clips, subs=()):
+        self._name, self._clips, self._subs = name, list(clips), list(subs)
+    def GetUniqueId(self): return "bin-" + self._name
+    def GetName(self): return self._name
+    def GetClipList(self): return self._clips
+    def GetSubFolderList(self): return self._subs
+
+class MPStub:
+    def __init__(self, cur, sel):
+        self._cur, self._sel = cur, sel
+    def GetCurrentFolder(self): return self._cur
+    def GetSelectedClips(self): return self._sel
+
+c1, c2, c3 = MPI("SH_2.mov", uid="c1"), MPI("SH_10.mov", uid="c2"), MPI("SH_1.mov", uid="c3")
+sub_bin = BinStub("Sub", [c2, c1])  # c1 duplicated across selection & bin
+top_bin = BinStub("Top", [], [sub_bin])
+empty_bin = BinStub("Empty", [])
+proj_mp = type("P", (), {"GetMediaPool": lambda self: MPStub(BinStub("Cur", [c3]), [c1, top_bin])})()
+sel_res, had_sel = br.get_selected_media_pool_items(proj_mp, include_subfolders=True)
+check("selected clips + bin recursion deduplicates by UID",
+      (had_sel, [i["name"] for i in sel_res], [i["tokens"]["{bin}"] for i in sel_res]),
+      (True, ["SH_2.mov", "SH_10.mov"], ["Cur", "Sub"]))
+proj_empty = type("P", (), {"GetMediaPool": lambda self: MPStub(BinStub("Cur", [c3]), [empty_bin])})()
+empty_res, empty_had = br.get_selected_media_pool_items(proj_empty)
+check("empty selected bin returns 0 items with had_selection=True",
+      (empty_res, empty_had), ([], True))
+
+# Natural sort (SH_2 before SH_10) & FPS DF parsing
+check("natural sort puts SH_2 before SH_10",
+      [i["name"] for i in br.sort_media_pool_items(
+          [{"name": "SH_10", "bin_index": 0}, {"name": "SH_2", "bin_index": 1}], "Name")],
+      ["SH_2", "SH_10"])
+check("parse_fps_and_df handles '29.97 DF'", br.parse_fps_and_df("29.97 DF", "0"), (29.97, True))
+
+# analyze_preview_names: changed-only collisions, case-insensitivity, blanks, unsafe chars
+existing_items = [{"name": "KeepDup", "uid": "k1"}, {"name": "KeepDup", "uid": "k2"},
+                  {"name": "TargetClip", "uid": "t1"}, {"name": "Other", "uid": "o1"}]
+res_no_change = br.analyze_preview_names(
+    existing_items[:2], ["KeepDup", "KeepDup"], all_items=existing_items,
+    operations=[RenameOp(OpType.PREFIX, affix_text="Z_")])
+check("unchanged duplicates do not trigger collision warning", res_no_change["collision_uids"], set())
+res_clash = br.analyze_preview_names(
+    [existing_items[3]], ["targetclip"], all_items=existing_items,
+    operations=[RenameOp(OpType.NUMBERING)])
+check("case-insensitive collision against hidden/unselected item detected",
+      res_clash["collision_uids"], {"o1"})
+res_flags = br.analyze_preview_names(
+    [{"name": "A", "uid": "u1"}, {"name": "B", "uid": "u2"}],
+    ["", "bad:name"], operations=[RenameOp(OpType.SEARCH_REPLACE, search_text="x", replace_text="y")])
+check("blank and filename-unsafe results flagged separately",
+      (res_flags["blank_uids"], res_flags["unsafe_uids"], res_flags["changed_count"]),
+      ({"u1"}, {"u2"}, 1))
+
+# Preset JSON resilience & new fields
+p2 = br.RenamePreset("V21", [br.serialize_op(RenameOp(OpType.SUFFIX, affix_text="_v1", affix_before_ext=True))])
+raw_bad_mix = json.dumps([
+    br.preset_to_dict(p2),
+    {"no_name": True},
+    {"name": "Partial", "operations": [{"op_type": "Add Prefix", "affix_text": "X_"}, {"op_type": "BAD_OP"}]},
+])
+loaded = br.presets_from_json(raw_bad_mix)
+check("presets_from_json preserves new fields and isolates malformed presets/ops",
+      (len(loaded), loaded[0].operations[0].get("affix_before_ext"), len(loaded[1].operations)),
+      (2, True, 1))
 
 print(f"\n{passes} passed, {len(fails)} failed")
 sys.exit(1 if fails else 0)

@@ -20,14 +20,14 @@
 """
 Find Clip in Timelines.py
 ─────────────────────────
-Version: 1.3
+Version: 1.4
 
 Searches all timelines in the current project for the selected clip and
-shows a popup listing the timelines that contain it.
+shows a popup listing the timelines that contain it (and every occurrence
+with its track and timecode).
 
-Double-click a timeline in the popup to switch to it; the playhead will
-jump (best-effort) to the in-point of the clip's first occurrence on
-that timeline.
+Double-click a timeline or occurrence in the popup to switch to it; the
+playhead will jump (best-effort) to that occurrence's in-point.
 
 Source detection priority:
   1. Selected clip in the Media Pool — explicit, and the only signal
@@ -40,8 +40,9 @@ Source detection priority:
 Run from:  Workspace ▸ Scripts  – or –  Workspace ▸ Console (exec/run)
 """
 
+import re
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 
 # ─── Resolve bootstrapping ────────────────────────────────────────────────────
@@ -204,20 +205,19 @@ def find_timelines_for_clip(project, target_id):
         ]
       }
     """
+    if not target_id:
+        return []
     results = []
-    tl_count = project.GetTimelineCount()
+    tl_count = project.GetTimelineCount() or 0
 
     for i in range(1, tl_count + 1):
         tl = project.GetTimelineByIndex(i)
-        # A missing index would otherwise take the whole scan down on the
-        # first GetTrackCount call. Every other GetTimelineByIndex loop in the
-        # repo guards this; this one did not.
         if tl is None:
             continue
         hits = []
 
         for track_type in ("video", "audio"):
-            track_count = tl.GetTrackCount(track_type)
+            track_count = tl.GetTrackCount(track_type) or 0
             for t in range(1, track_count + 1):
                 items = tl.GetItemListInTrack(track_type, t) or []
                 for idx, item in enumerate(items):
@@ -231,6 +231,11 @@ def find_timelines_for_clip(project, target_id):
                         })
 
         if hits:
+            hits.sort(key=lambda h: (
+                h["start_frame"],
+                0 if h["track_type"] == "video" else 1,
+                h["track"],
+            ))
             results.append({"name": tl.GetName(), "timeline": tl, "hits": hits})
 
     return results
@@ -238,14 +243,38 @@ def find_timelines_for_clip(project, target_id):
 
 # ─── Timecode helper ──────────────────────────────────────────────────────────
 
+def parse_fps_and_df(fps_val, df_val=None):
+    """Parse Resolve timelineFrameRate + timelineDropFrameTimecode into (fps, df)."""
+    df = str(df_val or "") in ("1", "True", "true")
+    if fps_val is None:
+        return None, df
+    s = str(fps_val).strip()
+    if "df" in s.lower() and "ndf" not in s.lower():
+        df = True
+    m = re.match(r"(\d+(?:\.\d+)?)", s)
+    if not m:
+        return None, df
+    try:
+        fps = float(m.group(1))
+        return (fps if fps > 0 else None), df
+    except ValueError:
+        return None, df
+
+
 def frames_to_timecode(frame, fps, drop_frame=False):
     """
     Convert an absolute timeline frame to "HH:MM:SS:FF" (or ";FF" when DF).
-    Returns None if inputs can't be parsed — playhead jump is best-effort.
+    Returns None if inputs can't be parsed or frame is negative.
     """
     try:
         frame = int(frame)
-        nominal = int(round(float(fps)))
+        if frame < 0:
+            return None
+        parsed_fps, df_from_str = parse_fps_and_df(fps)
+        if parsed_fps is None:
+            return None
+        drop_frame = bool(drop_frame) or df_from_str
+        nominal = int(round(parsed_fps))
         if nominal <= 0:
             return None
 
@@ -288,6 +317,13 @@ SEL_FG   = "#ffffff"   # selected row text
 BORDER   = "#1a1a1a"   # subtle dividers
 
 
+def _hit_label(hit, fps, df):
+    prefix = "V" if hit["track_type"] == "video" else "A"
+    tc = frames_to_timecode(hit["start_frame"], fps, df)
+    loc = tc if tc else f"frame {hit['start_frame']}"
+    return f"{prefix}{hit['track']}  {loc}"
+
+
 def show_popup(project, clip_name, source_label, results):
     root = tk.Tk()
     root.withdraw()                        # hide the blank root window
@@ -296,7 +332,8 @@ def show_popup(project, clip_name, source_label, results):
     win = tk.Toplevel(root)
     win.title("Clip Usage — Find in Timelines")
     win.configure(bg=BG_MAIN)
-    win.resizable(False, False)
+    win.resizable(True, True)
+    win.minsize(420, 220)
     win.attributes("-topmost", True)       # float above Resolve
 
     # ── Header ──
@@ -337,10 +374,10 @@ def show_popup(project, clip_name, source_label, results):
         )
         empty.pack(fill="x")
     else:
-        # ── Timeline list ──
+        # ── Timeline tree (expandable per-occurrence jumps) ──
         count_label = tk.Label(
             win,
-            text=f"Used in {len(results)} timeline(s)  —  double-click to open:",
+            text=f"Used in {len(results)} timeline(s)  —  double-click a timeline or occurrence to jump:",
             font=("Helvetica", 10, "bold"),
             bg=BG_MAIN, fg=FG_TEXT,
             padx=18,
@@ -348,9 +385,28 @@ def show_popup(project, clip_name, source_label, results):
         )
         count_label.pack(fill="x", pady=(10, 4))
 
-        # Scrollable frame for long lists
         frame = tk.Frame(win, bg=BG_MAIN, padx=18, pady=2)
         frame.pack(fill="both", expand=True)
+
+        style = ttk.Style(win)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure(
+            "RCT.Treeview",
+            background=BG_PANEL,
+            foreground=FG_TEXT,
+            fieldbackground=BG_PANEL,
+            borderwidth=0,
+            rowheight=24,
+            font=("Helvetica", 10),
+        )
+        style.map(
+            "RCT.Treeview",
+            background=[("selected", SEL_BG)],
+            foreground=[("selected", SEL_FG)],
+        )
 
         scrollbar = tk.Scrollbar(
             frame,
@@ -361,34 +417,54 @@ def show_popup(project, clip_name, source_label, results):
             highlightthickness=0,
             bd=0,
         )
-        listbox = tk.Listbox(
-            frame,
-            yscrollcommand=scrollbar.set,
-            font=("Helvetica", 11),
-            bg=BG_PANEL, fg=FG_TEXT,
-            selectbackground=SEL_BG,
-            selectforeground=SEL_FG,
-            selectmode="browse",
-            activestyle="none",
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            width=48,
-            height=min(len(results), 16)       # cap at 16 rows, then scroll
-        )
-        scrollbar.config(command=listbox.yview)
-
+        tree_rows = 0
         for r in results:
-            hit_summary = f"  ({len(r['hits'])}×)" if len(r['hits']) > 1 else ""
-            listbox.insert("end", f"  {r['name']}{hit_summary}")
+            tree_rows += 1 + (len(r["hits"]) if len(r["hits"]) > 1 and len(results) <= 5 else 0)
+        tree = ttk.Treeview(
+            frame,
+            style="RCT.Treeview",
+            show="tree",
+            selectmode="browse",
+            height=min(max(tree_rows, 4), 16),
+            yscrollcommand=scrollbar.set,
+        )
+        tree.column("#0", width=440, minwidth=320, stretch=True)
+        scrollbar.config(command=tree.yview)
+        tree.tag_configure("alt", background=BG_ALT)
+        tree.tag_configure("hit", foreground=FG_MUTED)
 
-        # Alternate row tint for readability
-        for i in range(0, listbox.size(), 2):
-            listbox.itemconfig(i, bg=BG_ALT)
+        row_targets = {}
+        for idx, r in enumerate(results):
+            tl = r["timeline"]
+            try:
+                fps, df = parse_fps_and_df(
+                    tl.GetSetting("timelineFrameRate"),
+                    tl.GetSetting("timelineDropFrameTimecode"),
+                )
+            except Exception:
+                fps, df = None, False
 
-        listbox.pack(side="left", fill="both", expand=True)
-        if len(results) > 16:
-            scrollbar.pack(side="right", fill="y")
+            hits = r["hits"]
+            tags = ("alt",) if idx % 2 == 0 else ()
+            if len(hits) == 1:
+                label = f"{r['name']}   [{_hit_label(hits[0], fps, df)}]"
+                iid = tree.insert("", "end", text=label, tags=tags)
+                row_targets[iid] = (r, hits[0], fps, df)
+            else:
+                label = f"{r['name']}   ({len(hits)}×)"
+                parent_iid = tree.insert(
+                    "", "end", text=label, open=(len(results) <= 5), tags=tags
+                )
+                row_targets[parent_iid] = (r, hits[0], fps, df)
+                for h_i, h in enumerate(hits, start=1):
+                    child_text = f"#{h_i}  {_hit_label(h, fps, df)}"
+                    child_iid = tree.insert(
+                        parent_iid, "end", text=child_text, tags=("hit",)
+                    )
+                    row_targets[child_iid] = (r, h, fps, df)
+
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
 
         # ── Status line (used for open-attempt errors) ──
         status_var = tk.StringVar(value="")
@@ -405,10 +481,13 @@ def show_popup(project, clip_name, source_label, results):
 
         # ── Open handler ──
         def open_selected(event=None):
-            selection = listbox.curselection()
-            if not selection:
+            sel = tree.selection()
+            if not sel:
                 return
-            r  = results[selection[0]]
+            target = row_targets.get(sel[0])
+            if not target:
+                return
+            r, hit, fps, df = target
             tl = r["timeline"]
 
             if not project.SetCurrentTimeline(tl):
@@ -416,19 +495,20 @@ def show_popup(project, clip_name, source_label, results):
                 return
             status_var.set("")
 
-            # Best-effort playhead jump to the first occurrence
             try:
-                fps   = tl.GetSetting("timelineFrameRate")
-                df_in = str(tl.GetSetting("timelineDropFrameTimecode"))
-                df    = df_in in ("1", "True", "true")
-                tc    = frames_to_timecode(r["hits"][0]["start_frame"], fps, df)
+                if fps is None:
+                    fps, df = parse_fps_and_df(
+                        tl.GetSetting("timelineFrameRate"),
+                        tl.GetSetting("timelineDropFrameTimecode"),
+                    )
+                tc = frames_to_timecode(hit["start_frame"], fps, df)
                 if tc:
                     tl.SetCurrentTimecode(tc)
             except Exception:
                 pass  # non-critical — timeline switch already succeeded
 
-        listbox.bind("<Double-Button-1>", open_selected)
-        listbox.bind("<Return>",          open_selected)
+        tree.bind("<Double-Button-1>", open_selected)
+        tree.bind("<Return>",          open_selected)
 
     # ── Close button ──
     btn_frame = tk.Frame(win, bg=BG_MAIN, pady=10)
@@ -449,12 +529,13 @@ def show_popup(project, clip_name, source_label, results):
 
     # Centre window on screen
     win.update_idletasks()
-    w  = win.winfo_width()
+    w  = max(win.winfo_width(), 480)
     h  = win.winfo_height()
     sw = win.winfo_screenwidth()
     sh = win.winfo_screenheight()
-    win.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
+    win.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
 
+    win.bind("<Escape>", lambda _e: win.destroy())
     win.protocol("WM_DELETE_WINDOW", win.destroy)
     win.grab_set()
     root.wait_window(win)
@@ -462,6 +543,15 @@ def show_popup(project, clip_name, source_label, results):
 
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
+
+def _show_warning(title, msg):
+    r = tk.Tk()
+    r.withdraw()
+    try:
+        messagebox.showwarning(title, msg, parent=r)
+    finally:
+        r.destroy()
+
 
 def main():
     try:
@@ -471,7 +561,7 @@ def main():
         return
 
     pm      = resolve.GetProjectManager()
-    project = pm.GetCurrentProject()
+    project = pm.GetCurrentProject() if pm else None
 
     if not project:
         print("[ERROR] No project open.")
@@ -482,11 +572,16 @@ def main():
 
     if target is None:
         print(f"[INFO] {source_label}")
-        messagebox.showwarning("Clip Usage", source_label)
+        _show_warning("Clip Usage", source_label)
         return
 
     clip_name = target.GetName()
     target_id = target.GetUniqueId()
+    if not target_id:
+        msg = f'Could not read unique ID for "{clip_name}".'
+        print(f"[ERROR] {msg}")
+        _show_warning("Clip Usage", msg)
+        return
 
     print(f"\n{'─'*60}")
     print(f"  Clip    : {clip_name}")
@@ -495,7 +590,7 @@ def main():
     print(f"{'─'*60}")
 
     # ── Search ──
-    tl_count = project.GetTimelineCount()
+    tl_count = project.GetTimelineCount() or 0
     print(f"  Scanning {tl_count} timeline(s)…")
     results = find_timelines_for_clip(project, target_id)
 

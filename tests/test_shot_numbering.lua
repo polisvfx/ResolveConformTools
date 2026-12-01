@@ -62,12 +62,15 @@ local function NewMediaPoolItem(name)
 end
 
 -- track/start/mpi -> a stub TimelineItem
-local function NewTimelineItem(mpi, trackIndex, startFrame, dur, trackType)
+local function NewTimelineItem(mpi, trackIndex, startFrame, dur, trackType, opts)
+    opts = opts or {}
     local self = {
         _mpi = mpi, _track = trackIndex, _start = startFrame,
         _dur = dur or 10, _uid = nextUid(),
         _trackType = trackType or "video",
+        _enabled = (opts.enabled == nil) and true or opts.enabled,
         markers = {},
+        _markersByFrame = {},
     }
     function self:GetMediaPoolItem() return self._mpi end
     function self:GetUniqueId() return self._uid end
@@ -75,23 +78,40 @@ local function NewTimelineItem(mpi, trackIndex, startFrame, dur, trackType)
     function self:GetEnd() return self._start + self._dur end
     function self:GetDuration() return self._dur end
     function self:GetLeftOffset() return 0 end
+    function self:GetClipEnabled() return self._enabled end
     function self:GetName()
         return (self._mpi and self._mpi:GetName()) or "generator"
     end
     function self:AddMarker(frame, color, name, note, duration)
-        table.insert(self.markers, { color = color, name = name, note = note })
+        if self._markersByFrame[frame] ~= nil then return false end
+        local info = { color = color, name = name, note = note, duration = duration }
+        self._markersByFrame[frame] = info
+        table.insert(self.markers, info)
         return true
     end
-    function self:GetMarkers() return {} end
-    function self:DeleteMarkerAtFrame(f) return true end
+    function self:GetMarkers() return self._markersByFrame end
+    function self:DeleteMarkerAtFrame(f)
+        if self._markersByFrame[f] ~= nil then
+            self._markersByFrame[f] = nil
+            return true
+        end
+        return false
+    end
     return self
 end
 
 -- Builds a stub Timeline out of a list of {mpi, track, start} descriptors.
 local function NewTimeline(name, items, opts)
     opts = opts or {}
-    local self = { _name = name, _items = items, _sel = opts.selection }
+    local self = {
+        _name = name, _items = items, _sel = opts.selection,
+        _disabledTracks = opts.disabledTracks or {},
+    }
     function self:GetName() return self._name end
+    function self:GetIsTrackEnabled(tt, idx)
+        if tt ~= "video" then return true end
+        return not self._disabledTracks[idx]
+    end
     function self:GetTrackCount(tt)
         if tt ~= "video" then return 0 end
         local maxTrack = 0
@@ -270,11 +290,12 @@ run("no API, selectedOnly requested", s.tl, cfg{ selectedOnly = true })
 check("falls back to whole timeline: A=0010", metaOf(s.A), "0010")
 check("falls back to whole timeline: B=0020", metaOf(s.B), "0020")
 
-print("\n=== 7. scope requested but nothing selected ===")
+print("\n=== 7. scope requested but nothing selected -> safe no-op ===")
 s = build{ select = {} }
 run("empty selection", s.tl, cfg{ selectedOnly = true })
-check("falls back to whole timeline: A=0010", metaOf(s.A), "0010")
-check("falls back to whole timeline: B=0020", metaOf(s.B), "0020")
+check("no-op: A untouched", metaOf(s.A), nil)
+check("no-op: B untouched", metaOf(s.B), nil)
+check("no-op: no marker on A@20", markerNames(s.a2), "")
 
 print("\n=== 8. selection includes an audio item ===")
 s = build{ select = { "b1" }, extraAudio = true }
@@ -289,6 +310,72 @@ s.B._meta["Shot"] = "PRESET_B"
 run("selected={B}, clearExisting", s.tl, cfg{ selectedOnly = true, clearExisting = true })
 check("B overwritten with 0020", metaOf(s.B), "0020")
 check("A's preexisting value survives", metaOf(s.A), "PRESET_A")
+
+print("\n=== 10. fresh MediaPoolItem wrapper proxies sharing GetUniqueId() ===")
+local sharedMeta = {}
+local function NewProxyMPI(name, uid)
+    local p = { _name = name, _uid = uid }
+    function p:GetName() return self._name end
+    function p:GetUniqueId() return self._uid end
+    function p:GetMetadata(k) return sharedMeta[k] end
+    function p:SetMetadata(k, v) sharedMeta[k] = v; return true end
+    return p
+end
+local p1 = NewProxyMPI("clipProxy", "shared-uid-999")
+local p2 = NewProxyMPI("clipProxy", "shared-uid-999")
+local px1 = NewTimelineItem(p1, 1, 0)
+local px2 = NewTimelineItem(p2, 1, 10)
+local ptl = NewTimeline("ProxyTL", { px1, px2 })
+run("distinct wrapper tables with same UID", ptl, cfg())
+check("shared source keeps first-instance number 0010", sharedMeta["Shot"], "0010")
+check("second wrapper recognized as duplicate -> Cyan:0020", markerNames(px2), "Cyan:0020")
+
+print("\n=== 11. ClearMarkersByNote clears both preserved and duplicate markers ===")
+s = build()
+s.A._meta["Shot"] = "0010"
+local env = run("mark preserved and duplicate", s.tl, cfg())
+local cnt = 0
+for _ in pairs(s.a1:GetMarkers()) do cnt = cnt + 1 end
+for _ in pairs(s.a2:GetMarkers()) do cnt = cnt + 1 end
+check("both clips got markers before clear", cnt, 2)
+local cleared = env.ClearMarkersByNote("Shotnumber Status", env.GetOrderedTimelineItems(s.tl))
+check("cleared both clips (including Duplicate note suffix)", cleared, 2)
+local rem = 0
+for _ in pairs(s.a1:GetMarkers()) do rem = rem + 1 end
+for _ in pairs(s.a2:GetMarkers()) do rem = rem + 1 end
+check("0 Shotnumber markers remain", rem, 0)
+
+print("\n=== 12. overwrite on selected duplicate does NOT wipe source Shot metadata ===")
+s = build{ select = { "a2" } }
+s.A._meta["Shot"] = "KEEP_ME"
+run("selected={a2}, clearExisting=true, keep", s.tl, cfg{ selectedOnly = true, clearExisting = true })
+check("A's Shot metadata survives", metaOf(s.A), "KEEP_ME")
+check("a2 still marked as duplicate 0030", markerNames(s.a2), "Cyan:0030")
+
+print("\n=== 13. skipDisabled skips disabled tracks and clips ===")
+local A3 = NewMediaPoolItem("A")
+local B3 = NewMediaPoolItem("B")
+local C3 = NewMediaPoolItem("C")
+local d1 = NewTimelineItem(A3, 1, 0)
+local d2 = NewTimelineItem(B3, 1, 10, 10, "video", { enabled = false })
+local d3 = NewTimelineItem(C3, 2, 20)
+local d4 = NewTimelineItem(NewMediaPoolItem("D"), 1, 30)
+local dtl = NewTimeline("DisabledTL", { d1, d2, d3, d4 }, { disabledTracks = { [2] = true } })
+run("skipDisabled=true", dtl, cfg{ skipDisabled = true })
+check("A3 gets 0010", metaOf(A3), "0010")
+check("disabled clip B3 untouched", metaOf(B3), nil)
+check("clip on disabled track V2 untouched", metaOf(C3), nil)
+check("D gets 0020 (skipped disabled items didn't consume numbers)", metaOf(d4:GetMediaPoolItem()), "0020")
+
+print("\n=== 14. prefix + custom start number + NextShotNumber ===")
+s = build()
+s.A._meta["Shot"] = "VFX_0120"
+env = loadWith(s.tl)
+local ord = env.GetOrderedTimelineItems(s.tl)
+check("NextShotNumber reads Shot metadata prefix", env.NextShotNumber(ord, "VFX_", 10), 130)
+run("prefix + custom start", s.tl, cfg{ prefix = "VFX_", numbering = "custom", startNumber = 200, clearExisting = true })
+check("A gets VFX_0200", metaOf(s.A), "VFX_0200")
+check("B gets VFX_0210", metaOf(s.B), "VFX_0210")
 
 print("\n" .. string.rep("=", 66))
 if failures == 0 then

@@ -243,6 +243,19 @@ check("two media pool entries, one file, merging on -> same identity",
 check("two media pool entries, one file, merging off -> different identity",
       clip_identity_key(dual_a, False) == clip_identity_key(dual_b, False), False)
 
+win_a = MPI("m1", r"C:\Proj\Shot\Clip.mov")
+win_b = MPI("m2", "c:/proj/shot/clip.mov")
+check("Windows drive paths normalise slashes and case",
+      clip_identity_key(win_a, True) == clip_identity_key(win_b, True), True)
+unc_a = MPI("u1", r"\\Server\Share\Take\A.mxf")
+unc_b = MPI("u2", "//server/share/take/a.mxf")
+check("UNC paths normalise slashes and case",
+      clip_identity_key(unc_a, True) == clip_identity_key(unc_b, True), True)
+posix_a = MPI("p1", "/mnt/Disk/A.mov")
+posix_b = MPI("p2", "/mnt/disk/a.mov")
+check("POSIX paths preserve case sensitivity",
+      clip_identity_key(posix_a, True) == clip_identity_key(posix_b, True), False)
+
 
 # ---------------------------------------------------------------------------
 # Manifest
@@ -988,18 +1001,98 @@ check("it records every setting that shapes a run",
       sorted(record),
       ["allow_disabled_clips", "connection_threshold", "import_clip_names",
        "mark_duplicates", "mark_retimed_clips", "merge_by_source_file",
-       "preserve_track_layout", "use_xml_retime", "video_only"])
+       "preserve_track_layout", "pull_handles", "use_xml_retime", "video_only"])
 check("preserve_track_layout defaults off for a caller that has no layout",
       record["preserve_track_layout"], False)
 check("and is carried through when a create run had one",
       build_settings_record(preserve_track_layout=True,
                             **SETTINGS_ARGS)["preserve_track_layout"], True)
+check("pull_handles defaults to 0", record["pull_handles"], 0)
+check("pull_handles is stored and clamped >= 0",
+      (build_settings_record(pull_handles=12, **SETTINGS_ARGS)["pull_handles"],
+       build_settings_record(pull_handles=-5, **SETTINGS_ARGS)["pull_handles"]),
+      (12, 0))
 
 # Every key update mode warns about has to exist, or the comparison reads as
 # "unchanged" for a setting that did change.
 for key in ("connection_threshold", "merge_by_source_file", "use_xml_retime",
-            "allow_disabled_clips"):
+            "allow_disabled_clips", "pull_handles"):
     check(f"update mode can compare {key}", key in record, True)
+
+
+# ---------------------------------------------------------------------------
+# v3.4 helper regression checks
+# ---------------------------------------------------------------------------
+
+print("\n== v3.4 pure-logic fixes ==")
+
+
+class _ReversedClip:
+    def GetStart(self):
+        return 0
+
+    def GetEnd(self):
+        return 50
+
+    def GetSourceStartFrame(self):
+        return 200
+
+    def GetSourceEndFrame(self):
+        return 100
+
+
+class _ClipWrap:
+    def __init__(self, c, name="rev"):
+        self.clip = c
+        self.name = name
+
+
+is_rev, rev_pct, rev_nl = is_clip_retimed(_ClipWrap(_ReversedClip()))
+check("reversed clip reports real speed instead of 0% hold",
+      (is_rev, round(rev_pct or 0.0, 1), rev_nl), (True, 200.0, False))
+
+neg_name, neg_note = build_retime_marker_text(
+    FakeClipInfo(pct=-800.0, start=100, end=300, reversed_=True))
+check("negative extreme retime triggers Extreme Retime marker",
+      (neg_name, "201 source frames (100-300)" in neg_note),
+      ("Extreme Retime", True))
+
+
+class _CrossingTrimItem:
+    def __init__(self):
+        self.left = 20
+        self.right = 20
+        self.calls = []
+        self.durations = []
+
+    def GetLeftOffset(self):
+        return float(self.left)
+
+    def GetRightOffset(self):
+        return float(self.right)
+
+    def SetLeftOffset(self, v):
+        self.calls.append(("L", v))
+        self.left = v
+        # Source span 70 frames (0..70): live duration = 70 - left - right
+        dur = 70 - self.left - self.right
+        self.durations.append(dur)
+        return dur > 0
+
+    def SetRightOffset(self, v):
+        self.calls.append(("R", v))
+        self.right = v
+        dur = 70 - self.left - self.right
+        self.durations.append(dur)
+        return dur > 0
+
+
+_apply_trim = ns["apply_trim"]
+_tri = _CrossingTrimItem()
+ok_t, a_s, a_e, why_t = _apply_trim(_tri, 20, 20, 35, 0, (100, 129))
+check("crossing shift grows right before shrinking left",
+      (ok_t, _tri.calls, all(d > 0 for d in _tri.durations), a_s, a_e),
+      (True, [("R", 0), ("L", 35)], True, 115, 149))
 
 
 # ---------------------------------------------------------------------------
