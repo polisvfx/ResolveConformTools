@@ -678,5 +678,80 @@ check("presets_from_json preserves new fields and isolates malformed presets/ops
       (len(loaded), loaded[0].operations[0].get("affix_before_ext"), len(loaded[1].operations)),
       (2, True, 1))
 
+# ---------------------------------------------------------------------------
+# Trim to Length (v2.2)
+# ---------------------------------------------------------------------------
+
+check("trim_name from start (longer, equal, shorter, empty)",
+      [br.trim_name("ABCDEFGH", 4),
+       br.trim_name("ABCD", 4),
+       br.trim_name("AB", 4),
+       br.trim_name("", 4)],
+      ["ABCD", "ABCD", "AB", ""])
+
+check("trim_name from end (longer, equal, shorter, empty)",
+      [br.trim_name("ABCDEFGH", 4, from_end=True),
+       br.trim_name("ABCD", 4, from_end=True),
+       br.trim_name("AB", 4, from_end=True),
+       br.trim_name("", 4, from_end=True)],
+      ["EFGH", "ABCD", "AB", ""])
+
+check("trim_name zero and negative length return empty string",
+      [br.trim_name("ABCDEF.mov", 0, False, False),
+       br.trim_name("ABCDEF.mov", 0, True, False),
+       br.trim_name("ABCDEF.mov", 0, False, True),
+       br.trim_name("ABCDEF.mov", 0, True, True),
+       br.trim_name("ABCDEF.mov", -3, False, False),
+       br.trim_name("ABCDEF.mov", -3, True, True)],
+      ["", "", "", "", "", ""])
+
+check("trim_name keep_extension with known media extensions, dot-versions, and leading dots",
+      [br.trim_name("A001C003_220101.mov", 8, from_end=False, keep_extension=True),
+       br.trim_name("A001C003_220101.mov", 6, from_end=True, keep_extension=True),
+       br.trim_name("plate_shot_01.exr", 5, from_end=True, keep_extension=True),
+       br.trim_name("SH_010.v002", 6, from_end=False, keep_extension=True),
+       br.trim_name("SH_010.v002", 4, from_end=True, keep_extension=True),
+       br.trim_name("no_extension_here", 4, from_end=True, keep_extension=True),
+       br.trim_name(".hidden", 4, from_end=False, keep_extension=True),
+       br.trim_name(".hidden", 4, from_end=True, keep_extension=True)],
+      ["A001C003.mov", "220101.mov", "ot_01.exr", "SH_010", "v002", "here", ".hid", "dden"])
+
+check("OpType.TRIM in apply_pipeline and compute_new_names",
+      [br.apply_pipeline("A001C003.mov",
+                         [RenameOp(OpType.TRIM, trim_length=4, trim_from_end=True, trim_keep_ext=True)],
+                         NOW),
+       names(plain("A001C003.mov", "B002_long.exr"),
+             [RenameOp(OpType.TRIM, trim_length=4, trim_from_end=True, trim_keep_ext=True),
+              RenameOp(OpType.PREFIX, affix_text="SH_")]),
+       names(plain("ABCDEF"), [RenameOp(OpType.TRIM, trim_length=2, enabled=False)])],
+      ["C003.mov", ["SH_C003.mov", "SH_long.exr"], ["ABCDEF"]])
+
+check("RenameOp.describe() for OpType.TRIM",
+      [RenameOp(OpType.TRIM, trim_length=8, trim_from_end=False, trim_keep_ext=False).describe(),
+       RenameOp(OpType.TRIM, trim_length=1, trim_from_end=True, trim_keep_ext=False).describe(),
+       RenameOp(OpType.TRIM, trim_length=6, trim_from_end=True, trim_keep_ext=True).describe(),
+       RenameOp(OpType.TRIM, trim_length=1, trim_from_end=False, trim_keep_ext=True).describe()],
+      ["Trim to first 8 chars",
+       "Trim to last 1 char",
+       "Trim to last 6 chars (keep extension)",
+       "Trim to first 1 char (keep extension)"])
+
+trim_op = RenameOp(OpType.TRIM, trim_length=6, trim_from_end=True, trim_keep_ext=True)
+rt_trim = br.deserialize_op(br.serialize_op(trim_op))
+p_trim = br.RenamePreset("TrimEnd", [br.serialize_op(trim_op)])
+loaded_trim = br.presets_from_json(br.presets_to_json([p_trim]))
+loaded_trim_op = br.deserialize_op(loaded_trim[0].operations[0])
+old_trim_defaults = br.deserialize_op({"op_type": "Trim to Length"})
+check("Trim op serialization, preset JSON round-trip, and old preset compatibility",
+      [(rt_trim.op_type, rt_trim.trim_length, rt_trim.trim_from_end, rt_trim.trim_keep_ext),
+       (len(loaded_trim), loaded_trim_op.op_type, loaded_trim_op.trim_length,
+        loaded_trim_op.trim_from_end, loaded_trim_op.trim_keep_ext),
+       (op.trim_length, op.trim_from_end, op.trim_keep_ext),
+       (old_trim_defaults.trim_length, old_trim_defaults.trim_from_end, old_trim_defaults.trim_keep_ext)],
+      [(OpType.TRIM, 6, True, True),
+       (1, OpType.TRIM, 6, True, True),
+       (8, False, False),
+       (8, False, False)])
+
 print(f"\n{passes} passed, {len(fails)} failed")
 sys.exit(1 if fails else 0)

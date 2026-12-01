@@ -20,7 +20,7 @@
 #
 """
 Batch Rename
-Version: 2.1
+Version: 2.2
 
 A comprehensive batch renaming utility for DaVinci Resolve.
 
@@ -38,6 +38,7 @@ Features:
     increment, start number or "continue after the highest existing number"
   - Change Case, Clean Name (strip extension / sequence range / sanitize unsafe chars)
   - Remove N characters from start, end, or specific position
+  - Trim to Length (keep first or last X characters, with optional "Keep extension")
   - A rename that would leave a blank name is skipped and flagged
   - Pipeline of composable, drag-reorderable operations
   - Live preview with collision detection, unsafe-char warnings, and changed-only filter
@@ -75,7 +76,7 @@ from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap,
 # ---------------------------------------------------------------------------
 
 PREFS_KEY = "ResolveConformTools.BatchRename"
-SCRIPT_VERSION = "2.1"
+SCRIPT_VERSION = "2.2"
 MAX_UNDO = 20
 
 TAB_MEDIA_POOL = "media_pool"
@@ -192,6 +193,7 @@ class OpType(Enum):
     REMOVE_START = "Remove from Start"
     REMOVE_END = "Remove from End"
     REMOVE_POSITION = "Remove at Position"
+    TRIM = "Trim to Length"
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +230,10 @@ class RenameOp:
     # Change Case
     case_mode: str = "upper"
     case_skip_ext: bool = True
+    # Trim to Length
+    trim_length: int = 8
+    trim_from_end: bool = False
+    trim_keep_ext: bool = False
 
     def describe(self) -> str:
         """Human-readable one-line summary for the operations list."""
@@ -274,6 +280,11 @@ class RenameOp:
             return f"Remove {self.remove_count} chars from end"
         elif self.op_type == OpType.REMOVE_POSITION:
             return f"Remove {self.remove_count} chars at pos {self.remove_position}"
+        elif self.op_type == OpType.TRIM:
+            side = "last" if self.trim_from_end else "first"
+            unit = "char" if self.trim_length == 1 else "chars"
+            extra = " (keep extension)" if self.trim_keep_ext else ""
+            return f"Trim to {side} {self.trim_length} {unit}{extra}"
         return self.op_type.value
 
 
@@ -394,6 +405,23 @@ def change_case(name: str, mode: str, skip_extension: bool = True) -> str:
                        for p in parts)
     elif mode == CASE_CAPITALIZE:
         name = name[:1].upper() + name[1:]
+    return name + ext
+
+
+def trim_name(name: str, length: int, from_end: bool = False,
+              keep_extension: bool = False) -> str:
+    """Trim a name to at most `length` characters, keeping from start or end.
+
+    When `keep_extension` is True, a known media extension is preserved and
+    only the stem is trimmed to `length` characters.
+    """
+    ext = ""
+    if keep_extension:
+        name, ext = split_extension(name)
+    if length <= 0:
+        return ""
+    if len(name) > length:
+        name = name[-length:] if from_end else name[:length]
     return name + ext
 
 
@@ -557,6 +585,9 @@ def apply_operation(name: str, op: RenameOp, now: Optional[datetime] = None,
         if 0 <= pos < len(name):
             name = name[:pos] + name[pos + count:]
 
+    elif op.op_type == OpType.TRIM:
+        name = trim_name(name, op.trim_length, op.trim_from_end, op.trim_keep_ext)
+
     return name
 
 
@@ -617,6 +648,7 @@ _OP_FIELDS = [
     "num_padding", "num_increment", "num_start", "num_start_mode", "num_count_over",
     "clean_extension", "clean_seq_range", "clean_sanitize",
     "case_mode", "case_skip_ext",
+    "trim_length", "trim_from_end", "trim_keep_ext",
 ]
 
 
@@ -1983,6 +2015,33 @@ class BatchRenameDialog(QDialog):
         remove_layout.addStretch()
         builder_layout.addWidget(self.remove_container)
 
+        # Trim to Length
+        self.trim_container = QWidget()
+        trim_layout = QVBoxLayout(self.trim_container)
+        trim_layout.setContentsMargins(0, 0, 0, 0)
+        trim_layout.setSpacing(4)
+        trim_len_row = QHBoxLayout()
+        trim_len_row.addWidget(QLabel("Trim to:"))
+        self.trim_length = QSpinBox()
+        self.trim_length.setRange(1, 999)
+        self.trim_length.setValue(8)
+        self.trim_length.setToolTip("Maximum number of characters to keep.")
+        trim_len_row.addWidget(self.trim_length)
+        trim_len_row.addWidget(QLabel("characters"))
+        trim_len_row.addStretch()
+        trim_layout.addLayout(trim_len_row)
+        trim_opts_row = QHBoxLayout()
+        self.trim_from_end = QCheckBox("From end (keep last chars)")
+        self.trim_from_end.setToolTip("Keep the last X characters instead of the first X characters.")
+        self.trim_keep_ext = QCheckBox("Keep extension")
+        self.trim_keep_ext.setToolTip(
+            "Preserve known media extension (e.g. .mov) and trim only the clip name stem.")
+        trim_opts_row.addWidget(self.trim_from_end)
+        trim_opts_row.addWidget(self.trim_keep_ext)
+        trim_opts_row.addStretch()
+        trim_layout.addLayout(trim_opts_row)
+        builder_layout.addWidget(self.trim_container)
+
         self.builder_message = QLabel("")
         self.builder_message.setStyleSheet("color: #ff6b6b;")
         self.builder_message.setWordWrap(True)
@@ -2768,6 +2827,7 @@ class BatchRenameDialog(QDialog):
         self.remove_container.setVisible(is_remove)
         self.position_label.setVisible(is_pos)
         self.remove_position.setVisible(is_pos)
+        self.trim_container.setVisible(ot == OpType.TRIM.value)
         self.num_separator.setEnabled(self.num_placement.currentIndex() != 0)
         place_key = PLACEMENT_LABELS[self.num_placement.currentIndex()][0]
         self.num_before_ext.setVisible(place_key == PLACE_AFTER)
@@ -2842,6 +2902,10 @@ class BatchRenameDialog(QDialog):
         elif op_type == OpType.REMOVE_POSITION:
             op.remove_count = self.remove_count.value()
             op.remove_position = self.remove_position.value()
+        elif op_type == OpType.TRIM:
+            op.trim_length = self.trim_length.value()
+            op.trim_from_end = self.trim_from_end.isChecked()
+            op.trim_keep_ext = self.trim_keep_ext.isChecked()
         return op
 
     def _on_next_free(self):
@@ -2918,6 +2982,9 @@ class BatchRenameDialog(QDialog):
         self.clean_ext.setChecked(op.clean_extension)
         self.clean_seq.setChecked(op.clean_seq_range)
         self.clean_sanitize.setChecked(op.clean_sanitize)
+        self.trim_length.setValue(max(1, op.trim_length))
+        self.trim_from_end.setChecked(op.trim_from_end)
+        self.trim_keep_ext.setChecked(op.trim_keep_ext)
         self.add_op_btn.setText("Apply Edit")
         self.cancel_edit_btn.setEnabled(True)
         self._on_op_type_changed()
