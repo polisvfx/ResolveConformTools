@@ -233,14 +233,14 @@ Scans the currently open project — or standalone `.drp` / `.drt` files via **S
 - **Refresh LUT List & Re-scan**: Calls `resolve.RefreshLUTList()` cleanly before re-scanning
 - **Show Missing List / Show Complete List / Copy Existing Files / Export Report**
 
-## Batch Rename (`v2.2`, Python, PySide6)
+## Batch Rename (`v2.3`, Python, PySide6)
 Advanced Renamer-style batch renamer with composable operations, filters, presets, live collision preview, and multi-level undo across two tabs:
 
 - **Media Pool Clips** (blue) renames source clips (`MediaPoolItem.SetName`).
 - **Timeline Clips** (orange) renames timeline instances (`TimelineItem.SetName`, Resolve 20.2+), with optional **Include audio tracks**, **Skip titles/generators**, **Skip disabled clips**, and **Skip locked tracks** toggles and per-track filter checkboxes.
-- **Operations**: Search & Replace (plain text or regex), Add Prefix / Suffix (with **Before ext**), **Numbering** (templates like `SH_{n}`, **Before extension**, **Continue after highest existing**, **Next free**, **Count over: every clip on the timeline**), **Change Case** (keep extension option), **Clean Name** (strip extensions / Resolve `[start-end]` sequence ranges + **Trim whitespace & sanitize illegal filename chars**), Remove N characters, and **Trim to Length** (keep first or last X characters, with optional keep extension).
-- **Tokens**: `{date}`, `{time}`, `{year}`, `{month}`, `{day}`, `{hour}`, `{minute}`, `{second}`, `{bin}`, `{reel}`, `{scene}`, `{shot}`, `{take}`, `{tc}`, plus Timeline tab `{source}`, `{track}`, `{timeline}`.
-- **Filters & Preview**: Filter by clip colour, flag, marker presence/colour, clip type, subfolders, and **Show changed only**; export/import presets as JSON; 20-level undo and **Restore Media Pool Names**; active-project verification guard before writing.
+- **Operations**: Search & Replace (plain text or regex), Add Prefix / Suffix (with **Before ext**), **Numbering** (templates like `SH_{n}`, **Before extension**, **Continue after highest existing**, **Next free**, **Count over: every clip on the timeline**), **Change Case** (keep extension option), **Clean Name** (strip extensions / Resolve `[start-end]` sequence ranges + **Trim whitespace & sanitize illegal filename chars**), Remove N characters, **Trim to Length** (keep first or last X characters, with optional keep extension), and **Trim by Delimiter** (keep or remove N delimiter-separated segments, with optional keep extension).
+- **Tokens & Picker**: Insert tokens via the **`+ Token`** picker next to Replace, Prefix/Suffix, and Numbering Template — `{date}`, `{time}`, `{year}`, `{month}`, `{day}`, `{hour}`, `{minute}`, `{second}`, `{bin}`, `{reel}`, `{scene}`, `{shot}`, `{take}`, `{ext}`, `{tc}`, plus Timeline tab `{source}`, `{source_raw}`, `{track}`, `{track_name}`, `{timeline}`.
+- **Filters, Live Preview & Collision Guard**: Live preview while building or editing operations (toggleable via **Live preview**); filter by clip colour, flag, marker presence/colour, clip type, subfolders, and **Show changed only**; **Auto-number collisions** (`_01`, `_02`...) plus a confirmation warning before writing colliding names; export/import presets as JSON; 20-level undo and **Restore Media Pool Names**; active-project verification guard before writing.
 
 ## Find Clip in Timelines (`v1.4`, Python)
 Searches every timeline in the current project for a clip selected in the Media Pool, on the timeline (`GetSelectedClips()`, Resolve 21.0.4+), or under the playhead (video or audio).

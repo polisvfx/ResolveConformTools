@@ -753,5 +753,132 @@ check("Trim op serialization, preset JSON round-trip, and old preset compatibili
        (8, False, False),
        (8, False, False)])
 
+# ---------------------------------------------------------------------------
+# Trim by Delimiter & Collision Resolution (v2.3)
+# ---------------------------------------------------------------------------
+
+check("trim_by_delimiter all 4 modes",
+      [br.trim_by_delimiter("A001_C003_220101_R1AB", "_", br.DELIM_KEEP_FIRST, 2),
+       br.trim_by_delimiter("A001_C003_220101_R1AB", "_", br.DELIM_KEEP_LAST, 2),
+       br.trim_by_delimiter("A001_C003_220101_R1AB", "_", br.DELIM_DROP_FIRST, 1),
+       br.trim_by_delimiter("A001_C003_220101_R1AB", "_", br.DELIM_DROP_LAST, 1)],
+      ["A001_C003", "220101_R1AB", "C003_220101_R1AB", "A001_C003_220101"])
+
+check("trim_by_delimiter multi-char, absent, empty delimiter, and boundary counts",
+      [br.trim_by_delimiter("SH010--plate--v002", "--", br.DELIM_KEEP_FIRST, 2),
+       br.trim_by_delimiter("plain.mov", "_", br.DELIM_KEEP_FIRST, 1, keep_extension=True),
+       br.trim_by_delimiter("A_B.mov", "", br.DELIM_KEEP_FIRST, 1),
+       br.trim_by_delimiter("A_B.mov", "_", br.DELIM_KEEP_FIRST, 0, keep_extension=True),
+       br.trim_by_delimiter("A_B.mov", "_", br.DELIM_KEEP_LAST, 0, keep_extension=True),
+       br.trim_by_delimiter("A_B.mov", "_", br.DELIM_DROP_FIRST, 0, keep_extension=True),
+       br.trim_by_delimiter("A_B.mov", "_", br.DELIM_DROP_LAST, 0, keep_extension=True),
+       br.trim_by_delimiter("A_B.mov", "_", br.DELIM_KEEP_FIRST, 5, keep_extension=True),
+       br.trim_by_delimiter("A_B.mov", "_", br.DELIM_DROP_FIRST, 2, keep_extension=True),
+       br.trim_by_delimiter("A_B.mov", "_", br.DELIM_DROP_LAST, 2, keep_extension=True)],
+      ["SH010--plate", "plain.mov", "A_B.mov", "", "", "A_B.mov", "A_B.mov", "A_B.mov", "", ""])
+
+check("trim_by_delimiter keep_extension with media ext, dot-version, no ext, leading dot",
+      [br.trim_by_delimiter("A001_C003_take1.mov", "_", br.DELIM_KEEP_FIRST, 2, keep_extension=True),
+       br.trim_by_delimiter("A001_C003_take1.exr", "_", br.DELIM_KEEP_LAST, 1, keep_extension=True),
+       br.trim_by_delimiter("SH_010.v002", ".", br.DELIM_KEEP_FIRST, 1, keep_extension=True),
+       br.trim_by_delimiter("SH_010_take1", "_", br.DELIM_DROP_LAST, 1, keep_extension=True),
+       br.trim_by_delimiter(".hidden_name", "_", br.DELIM_KEEP_FIRST, 1, keep_extension=True)],
+      ["A001_C003.mov", "take1.exr", "SH_010", "SH_010", ".hidden"])
+
+check("OpType.TRIM_DELIMITER pipeline, compute_new_names, and disabled skip",
+      [br.apply_pipeline("A001_C003_take1.mov",
+                         [RenameOp(OpType.TRIM_DELIMITER, delim_text="_",
+                                   delim_mode=br.DELIM_KEEP_FIRST, delim_count=2, delim_keep_ext=True)],
+                         NOW),
+       names(plain("A001_C003_t1.mov", "B002_C004_t2.exr"),
+             [RenameOp(OpType.TRIM_DELIMITER, delim_text="_",
+                       delim_mode=br.DELIM_DROP_LAST, delim_count=1, delim_keep_ext=True),
+              RenameOp(OpType.PREFIX, affix_text="PRJ_")]),
+       names(plain("A_B_C"),
+             [RenameOp(OpType.TRIM_DELIMITER, delim_text="_", delim_count=1, enabled=False)])],
+      ["A001_C003.mov", ["PRJ_A001_C003.mov", "PRJ_B002_C004.exr"], ["A_B_C"]])
+
+check("RenameOp.describe() for OpType.TRIM_DELIMITER",
+      [RenameOp(OpType.TRIM_DELIMITER, delim_text="_", delim_mode=br.DELIM_KEEP_FIRST,
+                delim_count=1, delim_keep_ext=False).describe(),
+       RenameOp(OpType.TRIM_DELIMITER, delim_text="-", delim_mode=br.DELIM_KEEP_LAST,
+                delim_count=2, delim_keep_ext=True).describe(),
+       RenameOp(OpType.TRIM_DELIMITER, delim_text="_", delim_mode=br.DELIM_DROP_FIRST,
+                delim_count=1, delim_keep_ext=False).describe(),
+       RenameOp(OpType.TRIM_DELIMITER, delim_text=".", delim_mode=br.DELIM_DROP_LAST,
+                delim_count=3, delim_keep_ext=True).describe()],
+      ['Keep first 1 segment by "_"',
+       'Keep last 2 segments by "-" (keep extension)',
+       'Remove first 1 segment by "_"',
+       'Remove last 3 segments by "." (keep extension)'])
+
+delim_op = RenameOp(OpType.TRIM_DELIMITER, delim_text="-", delim_mode=br.DELIM_KEEP_LAST,
+                    delim_count=2, delim_keep_ext=True)
+rt_delim = br.deserialize_op(br.serialize_op(delim_op))
+p_delim = br.RenamePreset("DelimLast2", [br.serialize_op(delim_op)], extra={"auto_disambiguate": True})
+loaded_delim = br.presets_from_json(br.presets_to_json([p_delim]))
+loaded_delim_op = br.deserialize_op(loaded_delim[0].operations[0])
+old_delim_defaults = br.deserialize_op({"op_type": "Trim by Delimiter"})
+check("Trim by Delimiter serialization, preset JSON round-trip, and legacy defaults",
+      [(rt_delim.op_type, rt_delim.delim_text, rt_delim.delim_mode,
+        rt_delim.delim_count, rt_delim.delim_keep_ext),
+       (len(loaded_delim), loaded_delim[0].extra.get("auto_disambiguate"),
+        loaded_delim_op.op_type, loaded_delim_op.delim_text,
+        loaded_delim_op.delim_mode, loaded_delim_op.delim_count, loaded_delim_op.delim_keep_ext),
+       (op.delim_text, op.delim_mode, op.delim_count, op.delim_keep_ext),
+       (old_delim_defaults.delim_text, old_delim_defaults.delim_mode,
+        old_delim_defaults.delim_count, old_delim_defaults.delim_keep_ext)],
+      [(OpType.TRIM_DELIMITER, "-", br.DELIM_KEEP_LAST, 2, True),
+       (1, True, OpType.TRIM_DELIMITER, "-", br.DELIM_KEEP_LAST, 2, True),
+       ("_", br.DELIM_KEEP_FIRST, 1, False),
+       ("_", br.DELIM_KEEP_FIRST, 1, False)])
+
+# Collision resolution
+trim_dummy_ops = [RenameOp(OpType.TRIM, trim_length=4)]
+col_no_ext = plain("A001_t1", "A001_t2")
+res_no_ext = br.resolve_collisions(col_no_ext, ["A001", "A001"], operations=trim_dummy_ops)
+check("resolve_collisions without extension", res_no_ext, ["A001_01", "A001_02"])
+check("resolve_collisions leaves zero collisions in analyze_preview_names (no ext)",
+      br.analyze_preview_names(col_no_ext, res_no_ext, operations=trim_dummy_ops)["collision_uids"],
+      set())
+
+col_with_ext = plain("A001_t1.mov", "A001_t2.mov")
+res_with_ext = br.resolve_collisions(col_with_ext, ["A001.mov", "A001.mov"], operations=trim_dummy_ops)
+check("resolve_collisions preserves known media extension", res_with_ext, ["A001_01.mov", "A001_02.mov"])
+
+col_unchanged_mix = plain("A001", "A001_t2", "A001_t3")
+res_unchanged_mix = br.resolve_collisions(
+    col_unchanged_mix, ["A001", "A001", "A001"], operations=trim_dummy_ops)
+check("resolve_collisions keeps unchanged item and numbers only changed colliding items",
+      res_unchanged_mix, ["A001", "A001_01", "A001_02"])
+
+shown_one = [{"name": "A001_t1.mov", "uid": "s1"}]
+all_with_hidden = shown_one + [{"name": "A001.mov", "uid": "h1"}, {"name": "A001_01.mov", "uid": "h2"}]
+res_hidden = br.resolve_collisions(shown_one, ["A001.mov"], all_items=all_with_hidden, operations=trim_dummy_ops)
+check("resolve_collisions avoids hidden untouched items and skips existing _01",
+      res_hidden, ["A001_02.mov"])
+check("resolve_collisions against hidden items leaves zero collisions",
+      br.analyze_preview_names(shown_one, res_hidden, all_items=all_with_hidden,
+                               operations=trim_dummy_ops)["collision_uids"],
+      set())
+
+col_case = plain("Shot_a", "shot_b")
+res_case = br.resolve_collisions(col_case, ["Shot", "shot"], operations=trim_dummy_ops)
+check("resolve_collisions is case-insensitive", res_case, ["Shot_01", "shot_02"])
+check("resolve_collisions case-insensitive leaves zero collisions",
+      br.analyze_preview_names(col_case, res_case, operations=trim_dummy_ops)["collision_uids"],
+      set())
+
+untouched_dups = plain("Keep", "Keep")
+check("resolve_collisions ignores untouched duplicates and disabled pipelines",
+      [br.resolve_collisions(untouched_dups, ["Keep", "Keep"], operations=trim_dummy_ops),
+       br.resolve_collisions(col_no_ext, ["A001", "A001"], operations=[RenameOp(OpType.TRIM, enabled=False)])],
+      [["Keep", "Keep"], ["A001", "A001"]])
+
+col_blanks = plain("A", "B", "C_1", "C_2")
+res_blanks = br.resolve_collisions(col_blanks, ["", "  ", "C", "C"], operations=trim_dummy_ops)
+check("resolve_collisions leaves blank names untouched while resolving others",
+      res_blanks, ["", "  ", "C_01", "C_02"])
+
 print(f"\n{passes} passed, {len(fails)} failed")
 sys.exit(1 if fails else 0)
