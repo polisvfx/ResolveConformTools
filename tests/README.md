@@ -27,7 +27,6 @@ fuscript.exe -l lua tests/luacheck.lua
 
 # Shot Numbering semantics, against stubbed Resolve objects
 fuscript.exe -l lua tests/test_shot_numbering.lua
-fuscript.exe -l lua tests/test_shot_numbering_clipname.lua
 
 # Python logic tests (no Resolve needed; live sections self-skip)
 python tests/test_part_a.py     # Copy Clip to Nuke clip selection
@@ -138,6 +137,41 @@ ProRes clip with audio):
 | `CopyAttributes(allVideoAttributes, clipColor)` | copies zoom, crop and clip colour |
 | `GetCDL(1)` | returns the active version's CDL (`Saturation` as a float) |
 
+### Shot Numbering Media Pool duplication probes (21.2.0.6)
+
+`live_shot_numbering_dup_probe.py` checks how `ImportMedia`, `MoveClips`,
+`DeleteFolders`, and the Take Selector API (`AddTake` / `SelectTakeByIndex` /
+`FinalizeTake`) behave when duplicating Media Pool entries and swapping
+timeline items in place in a throwaway project `RCT_SHOTDUP_<pid>`. Its Part 3
+also drives `Shot Numbering.lua` end-to-end across two bins (`E2EBin`, `E2EBin2`),
+5 timeline clips (2 batched duplication waves), automatic working-timeline
+duplication (`_ShotNumbered` & `_ShotNumbered_2`), `"repeats"` vs `"all"` full
+isolation, default `timeline_name` mode, shared-link auditing, and the live
+`CreateProgressWindow`:
+
+```bash
+RCT_LIVE_WRITE=1 py -3.12 -u tests/live_shot_numbering_dup_probe.py
+```
+
+Run on **21.2.0.6** on 2026-12-01..02 (25 fps project, timeline at 90000, 150-frame
+ProRes clip with stereo audio & `Start TC = 01:00:00:00`, plus a 10-frame PNG
+sequence):
+
+| Probe | Answer |
+|---|---|
+| `ImportMedia([path])` vs `ImportMedia([{"FilePath": path}])` (single file) | string form imports `1` clip; dict form without `StartIndex`/`EndIndex` returns `[]` |
+| `ImportMedia` / `AddItemListToMediaPool` into same bin | deduplicates in-bin (returns the existing `MediaPoolItem`) |
+| `ImportMedia` into an empty subfolder (`Shot Duplicates`) | creates a distinct `MediaPoolItem` (2nd import in same subfolder deduplicates) |
+| `MoveClips([dup], orig_bin)` + `DeleteFolders([sub])` | moves duplicate back into original bin keeping distinct UID; empty staging bin deletes cleanly and can be reused for 3x+ copies |
+| Image sequence `File Path` + `ImportMedia` | `seq_[1001-1010].png` → `{"FilePath": "...%04d.png", "StartIndex": 1001, "EndIndex": 1010}` creates distinct duplicate |
+| `SetMetadata` / `SetName` on duplicate | completely independent from the original `MediaPoolItem` |
+| `AddTake(dup, startFrame, endFrame)` frame space | 0-based inclusive offsets (`GetLeftOffset()` to `GetLeftOffset() + GetDuration() - 1`); matches `GetTakeByIndex(1)`; image sequences can have negative `GetLeftOffset()` and use `t2.startFrame + t1.startFrame..t1.endFrame` (`StartIndex`-based frames) |
+| Grade (LUT hash), color versions, Fusion comp, transform (`ZoomX`/`Pan`), markers, enabled state | **survive** `AddTake` → `SelectTakeByIndex` → `FinalizeTake` |
+| Clip color, flags, custom timeline clip name | **cleared/reset** by `FinalizeTake` (must be snapshotted and restored) |
+| Linked audio (`GetLinkedItems`) | audio clip swaps to `dup` automatically in sync (`linked=1, aud=1`) |
+| Retimes (`50%`, `-100%`, freeze `0%`) | `AddTake` returns `False` (item left untouched) |
+| Adjacent / abutting transition (`Cross Dissolve`, including `tr.endFrame == itemStart`) | `FinalizeTake` **deletes** even an abutting end-aligned transition (Probe J2: `trSpan=[(92120,92130)], j2bStart=92130` deleted after `FinalizeTake`; guard with inclusive `<=` / `>=`) |
+
 `final_live_check.py` waits up to six minutes for a timeline selection, so you can
 start it and then make the selection. For its Find Clip assertions to exercise the
 timeline-selection tier, the **Media Pool selection must be empty** — otherwise the
@@ -165,13 +199,20 @@ Stub MediaPoolItems and TimelineItems record every `SetMetadata`, `SetName` and
 
 ## What is covered
 
-`test_shot_numbering.lua` (9 scenarios) and `test_shot_numbering_clipname.lua`
-(7 scenarios) are the important ones. Both assert that the **default settings
-reproduce the pre-scope behaviour exactly**, so a regression in the common path is
-caught immediately. They also cover both numbering modes, the duplicate-instance
-consequence of "keep full-timeline numbers", scoped overwrite and scoped restore
-staying inside the selection, audio items in a selection, and the fallbacks when the
-selection API is missing or nothing is selected.
+`test_shot_numbering.lua` (61 scenarios) is the main Lua test suite. It
+asserts that `timeline_name` is the default mode while preserving **full parity**
+with legacy `"Shot"` metadata behavior, covers Media Pool Clip Name mode, all
+selection/numbering combinations, `RestoreOriginalClipNames` /
+`RestoreMediaPoolFileNames`, and exercises automatic working-timeline duplication
+(`<Timeline>_ShotNumbered` without suffix chaining, plus selection mapping),
+`"repeats"` vs `"all"` full-isolation Media Pool duplication, Smart Keeper
+Selection for retimed / overlapping-transition / out-of-scope clips, inclusive
+transition-edge (`<=` / `>=`) guarding, batched wave Media Pool duplication
+(`<= 2` bin switches across multiple bins, `staging bin` leftover guard), 1-arg
+`AddTake` + `StartIndex` image-sequence rebasing + Pass-3 wave fallbacks,
+post-run shared-link auditing (`AuditSharedMediaPoolItems`), mid-run cancel
+orphan cleanup, live progress window opening before timeline duplication, and
+warning summary UI (`FinishWithWarning`).
 
 `test_part_f.py` is the other important one: it drives `run_update_workflow()` in
 **Generate All Clips Timeline PRO.py** end to end against a stubbed Resolve —

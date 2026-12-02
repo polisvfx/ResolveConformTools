@@ -23,7 +23,6 @@ print("Repo root: " .. base)
 
 local files = {
     "Shot Numbering.lua",
-    "Shot Numbering (Clip Name).lua",
     "Mark Duplicate Clips.lua",
     "Copy Timeline Settings.lua",
     "Remove Audio.lua",
