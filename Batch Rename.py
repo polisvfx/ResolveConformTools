@@ -20,7 +20,7 @@
 #
 """
 Batch Rename
-Version: 2.2
+Version: 2.3
 
 A comprehensive batch renaming utility for DaVinci Resolve.
 
@@ -32,16 +32,18 @@ Two tabs rename two different things:
     and two uses of the same source can carry different names.
 
 Features:
-  - Search & Replace (plain text or regex, token escaping in regex mode)
-  - Add Prefix / Suffix (with optional "Insert before extension" + conform tokens)
-  - Numbering: template, placement (with optional "Before extension"), padding,
-    increment, start number or "continue after the highest existing number"
+  - Search & Replace (plain text or regex, token escaping in regex mode, + Token picker)
+  - Add Prefix / Suffix (with optional "Insert before extension" + conform token picker)
+  - Numbering: template (+ Token picker), placement (with optional "Before extension"),
+    padding, increment, start number or "continue after the highest existing number"
   - Change Case, Clean Name (strip extension / sequence range / sanitize unsafe chars)
   - Remove N characters from start, end, or specific position
   - Trim to Length (keep first or last X characters, with optional "Keep extension")
+  - Trim by Delimiter (keep or remove N segments split by a delimiter, optional "Keep extension")
   - A rename that would leave a blank name is skipped and flagged
   - Pipeline of composable, drag-reorderable operations
-  - Live preview with collision detection, unsafe-char warnings, and changed-only filter
+  - Live preview (updates while building/editing) with collision detection, optional
+    auto-numbering on collisions, confirmation guard, unsafe-char warnings, and changed-only filter
   - Filters: clip type, clip color, flag, markers; timeline tracks (incl. audio),
     skip non-media/disabled/locked tracks, and selection
   - Restore timeline clip names from their Media Pool clip
@@ -65,7 +67,7 @@ from PySide6.QtWidgets import (
     QComboBox, QSpinBox, QCheckBox, QPushButton, QTreeWidget,
     QTreeWidgetItem, QListWidget, QListWidgetItem, QWidget, QGroupBox,
     QSplitter, QSizePolicy, QAbstractItemView, QTabWidget, QGridLayout,
-    QFileDialog, QScrollArea,
+    QFileDialog, QScrollArea, QMenu, QMessageBox,
 )
 from PySide6.QtCore import Qt, Signal, QTimer, QEventLoop
 from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap, QPen
@@ -76,7 +78,7 @@ from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap,
 # ---------------------------------------------------------------------------
 
 PREFS_KEY = "ResolveConformTools.BatchRename"
-SCRIPT_VERSION = "2.2"
+SCRIPT_VERSION = "2.3"
 MAX_UNDO = 20
 
 TAB_MEDIA_POOL = "media_pool"
@@ -98,6 +100,33 @@ TIMELINE_TOKENS = ["{source}", "{source_raw}", "{track}", "{track_name}", "{time
 METADATA_TOKENS = ["{reel}", "{bin}", "{scene}", "{shot}", "{take}", "{ext}"]
 NUMBER_TOKEN = "{n}"
 ALL_KNOWN_TOKENS = [NUMBER_TOKEN] + list(DATETIME_TOKENS) + TIMELINE_TOKENS + METADATA_TOKENS
+
+TOKEN_METADATA_ITEMS = [
+    ("{reel}", "Reel Name"),
+    ("{bin}", "Media Pool Bin"),
+    ("{scene}", "Scene metadata"),
+    ("{shot}", "Shot metadata"),
+    ("{take}", "Take metadata"),
+    ("{ext}", "Known media extension"),
+]
+TOKEN_TIMELINE_ITEMS = [
+    ("{source}", "Source clip name (cleaned)"),
+    ("{source_raw}", "Source clip name (raw)"),
+    ("{track}", "Track label (e.g. V1, A1)"),
+    ("{track_name}", "Track name"),
+    ("{timeline}", "Timeline name"),
+    ("{tc}", "Timeline start timecode"),
+]
+TOKEN_DATETIME_ITEMS = [
+    ("{date}", "Date (YYYY-MM-DD)"),
+    ("{time}", "Time (HH-MM-SS)"),
+    ("{year}", "Year (YYYY)"),
+    ("{month}", "Month (MM)"),
+    ("{day}", "Day (DD)"),
+    ("{hour}", "Hour (HH)"),
+    ("{minute}", "Minute (MM)"),
+    ("{second}", "Second (SS)"),
+]
 
 # Media pool clip types returned by GetClipProperty("Type").
 # Each entry: checkbox ID -> (label, set of type strings to match).
@@ -161,6 +190,18 @@ CASE_LABELS = [
     (CASE_CAPITALIZE, "Capitalize first letter"),
 ]
 
+# Trim by Delimiter
+DELIM_KEEP_FIRST = "keep_first"
+DELIM_KEEP_LAST = "keep_last"
+DELIM_DROP_FIRST = "drop_first"
+DELIM_DROP_LAST = "drop_last"
+DELIM_LABELS = [
+    (DELIM_KEEP_FIRST, "Keep first N segments"),
+    (DELIM_KEEP_LAST, "Keep last N segments"),
+    (DELIM_DROP_FIRST, "Remove first N segments"),
+    (DELIM_DROP_LAST, "Remove last N segments"),
+]
+
 # Known media extensions (case-insensitive) so dot-versions like ".v002", ".v01a",
 # ".final", ".draft", or ".comp" are preserved instead of mistaken for extensions.
 MEDIA_EXTENSIONS = {
@@ -194,6 +235,7 @@ class OpType(Enum):
     REMOVE_END = "Remove from End"
     REMOVE_POSITION = "Remove at Position"
     TRIM = "Trim to Length"
+    TRIM_DELIMITER = "Trim by Delimiter"
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +276,11 @@ class RenameOp:
     trim_length: int = 8
     trim_from_end: bool = False
     trim_keep_ext: bool = False
+    # Trim by Delimiter
+    delim_text: str = "_"
+    delim_mode: str = "keep_first"
+    delim_count: int = 1
+    delim_keep_ext: bool = False
 
     def describe(self) -> str:
         """Human-readable one-line summary for the operations list."""
@@ -285,6 +332,16 @@ class RenameOp:
             unit = "char" if self.trim_length == 1 else "chars"
             extra = " (keep extension)" if self.trim_keep_ext else ""
             return f"Trim to {side} {self.trim_length} {unit}{extra}"
+        elif self.op_type == OpType.TRIM_DELIMITER:
+            verb = {
+                DELIM_KEEP_FIRST: "Keep first",
+                DELIM_KEEP_LAST: "Keep last",
+                DELIM_DROP_FIRST: "Remove first",
+                DELIM_DROP_LAST: "Remove last",
+            }.get(self.delim_mode, self.delim_mode)
+            unit = "segment" if self.delim_count == 1 else "segments"
+            extra = " (keep extension)" if self.delim_keep_ext else ""
+            return f'{verb} {self.delim_count} {unit} by "{self.delim_text}"{extra}'
         return self.op_type.value
 
 
@@ -423,6 +480,36 @@ def trim_name(name: str, length: int, from_end: bool = False,
     if len(name) > length:
         name = name[-length:] if from_end else name[:length]
     return name + ext
+
+
+def trim_by_delimiter(name: str, delimiter: str, mode: str = DELIM_KEEP_FIRST,
+                      count: int = 1, keep_extension: bool = False) -> str:
+    """Keep or remove `count` segments of `name` split by `delimiter`.
+
+    Names that do not contain `delimiter` are left unchanged. When
+    `keep_extension` is True, a known media extension is preserved separately.
+    """
+    if not delimiter:
+        return name
+    ext = ""
+    if keep_extension:
+        name, ext = split_extension(name)
+    if count <= 0:
+        return "" if mode in (DELIM_KEEP_FIRST, DELIM_KEEP_LAST) else (name + ext)
+    if delimiter not in name:
+        return name + ext
+    parts = name.split(delimiter)
+    if mode == DELIM_KEEP_FIRST:
+        kept = parts[:count]
+    elif mode == DELIM_KEEP_LAST:
+        kept = parts[-count:]
+    elif mode == DELIM_DROP_FIRST:
+        kept = parts[count:]
+    elif mode == DELIM_DROP_LAST:
+        kept = parts[:-count] if count < len(parts) else []
+    else:
+        kept = parts
+    return (delimiter.join(kept) + ext) if kept else ""
 
 
 # ---------------------------------------------------------------------------
@@ -588,6 +675,10 @@ def apply_operation(name: str, op: RenameOp, now: Optional[datetime] = None,
     elif op.op_type == OpType.TRIM:
         name = trim_name(name, op.trim_length, op.trim_from_end, op.trim_keep_ext)
 
+    elif op.op_type == OpType.TRIM_DELIMITER:
+        name = trim_by_delimiter(
+            name, op.delim_text, op.delim_mode, op.delim_count, op.delim_keep_ext)
+
     return name
 
 
@@ -649,6 +740,7 @@ _OP_FIELDS = [
     "clean_extension", "clean_seq_range", "clean_sanitize",
     "case_mode", "case_skip_ext",
     "trim_length", "trim_from_end", "trim_keep_ext",
+    "delim_text", "delim_mode", "delim_count", "delim_keep_ext",
 ]
 
 
@@ -1200,6 +1292,72 @@ def analyze_preview_names(shown_items: list, new_names: list,
     }
 
 
+def resolve_collisions(shown_items: list, new_names: list,
+                       all_items: Optional[list] = None,
+                       operations: Optional[list] = None,
+                       separator: str = "_", padding: int = 2) -> list:
+    """Append _01, _02... (before known extensions) to disambiguate colliding names."""
+    has_enabled_op = any(op.enabled for op in (operations or []))
+    if not has_enabled_op or not shown_items:
+        return list(new_names)
+
+    shown_uids = {info.get("uid") for info in shown_items}
+    reserved_keys = set()
+    for info in (all_items or []):
+        if info.get("uid") not in shown_uids:
+            stripped = info["name"].strip()
+            if stripped:
+                reserved_keys.add(stripped.casefold())
+
+    groups = {}
+    for idx, (info, new) in enumerate(zip(shown_items, new_names)):
+        stripped = new.strip()
+        if not stripped:
+            continue
+        changed = (new != info["name"])
+        key = stripped.casefold()
+        if not changed:
+            reserved_keys.add(key)
+        groups.setdefault(key, []).append((idx, changed))
+
+    colliding_indices = set()
+    for key, members in groups.items():
+        if not any(ch for _, ch in members):
+            continue
+        if len(members) > 1 or (all(ch for _, ch in members) and key in reserved_keys):
+            for idx, ch in members:
+                if ch:
+                    colliding_indices.add(idx)
+
+    if not colliding_indices:
+        return list(new_names)
+
+    used_keys = set(reserved_keys)
+    for idx, new in enumerate(new_names):
+        if idx not in colliding_indices:
+            stripped = new.strip()
+            if stripped:
+                used_keys.add(stripped.casefold())
+
+    result = list(new_names)
+    counters = {}
+    for idx in sorted(colliding_indices):
+        orig = new_names[idx]
+        stem, ext = split_extension(orig)
+        base_key = orig.strip().casefold()
+        n = counters.get(base_key, 1)
+        while True:
+            cand = f"{stem}{separator}{format_number(n, padding)}{ext}"
+            cand_key = cand.strip().casefold()
+            if cand_key not in used_keys:
+                used_keys.add(cand_key)
+                counters[base_key] = n + 1
+                result[idx] = cand
+                break
+            n += 1
+    return result
+
+
 def restore_plan(items: list) -> list:
     """[(item_info, media_pool_name)] for items whose name differs from their source."""
     return [(i, i["source_name"]) for i in items
@@ -1563,6 +1721,27 @@ QTabBar::tab {
 }
 QTabBar::tab:selected { background: #2b2b2b; color: #ffffff; }
 QTabBar::tab:hover:!selected { background: #3a3a3a; }
+QMenu {
+    background-color: #2f2f2f;
+    color: #cccccc;
+    border: 1px solid #555555;
+    padding: 3px 0px;
+}
+QMenu::item {
+    padding: 4px 18px 4px 12px;
+}
+QMenu::item:selected {
+    background-color: #2d89ef;
+    color: #ffffff;
+}
+QMenu::item:disabled {
+    color: #666666;
+}
+QMenu::separator {
+    height: 1px;
+    background: #4a4a4a;
+    margin: 3px 8px;
+}
 """
 
 OP_ROW_STYLE = """
@@ -1761,6 +1940,8 @@ class BatchRenameDialog(QDialog):
         self.undo_stack: list[UndoRecord] = []
         self.presets: list[RenamePreset] = load_presets()
         self.editing_index: Optional[int] = None
+        self._loading_builder: bool = False
+        self._builder_dirty: bool = False
         self.default_preset: str = load_default_preset_name()
 
         # Media pool tab state
@@ -1806,7 +1987,7 @@ class BatchRenameDialog(QDialog):
         key = event.key()
         if key == Qt.Key_Escape:
             if self.editing_index is not None:
-                self._exit_edit_mode()
+                self._on_cancel_edit()
                 event.accept()
             return
         if event.matches(QKeySequence.Undo):
@@ -1851,6 +2032,42 @@ class BatchRenameDialog(QDialog):
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([430, 1020])
 
+    def _make_token_button(self, target_edit: QLineEdit, include_number: bool = False) -> QPushButton:
+        """Create a compact '+ Token' menu button that inserts tokens at the cursor."""
+        btn = QPushButton("+ Token")
+        btn.setToolTip("Insert a metadata, timeline, or date token at the cursor.")
+        menu = QMenu(btn)
+
+        def _populate():
+            menu.clear()
+            if include_number:
+                act = menu.addAction(f"{NUMBER_TOKEN}  —  Sequence number")
+                act.triggered.connect(lambda _c=False, t=NUMBER_TOKEN: _insert(t))
+                menu.addSeparator()
+            for tok, desc in TOKEN_METADATA_ITEMS:
+                act = menu.addAction(f"{tok}  —  {desc}")
+                act.triggered.connect(lambda _c=False, t=tok: _insert(t))
+            menu.addSeparator()
+            is_tl = self._tab() == TAB_TIMELINE
+            for tok, desc in TOKEN_TIMELINE_ITEMS:
+                label = f"{tok}  —  {desc}" if is_tl else f"{tok}  —  {desc} (Timeline tab)"
+                act = menu.addAction(label)
+                act.setEnabled(is_tl)
+                act.triggered.connect(lambda _c=False, t=tok: _insert(t))
+            menu.addSeparator()
+            dt_menu = menu.addMenu("Date && Time")
+            for tok, desc in TOKEN_DATETIME_ITEMS:
+                act = dt_menu.addAction(f"{tok}  —  {desc}")
+                act.triggered.connect(lambda _c=False, t=tok: _insert(t))
+
+        def _insert(tok: str):
+            target_edit.insert(tok)
+            target_edit.setFocus()
+
+        menu.aboutToShow.connect(_populate)
+        btn.setMenu(menu)
+        return btn
+
     def _build_left_panel(self):
         left = QWidget()
         left_layout = QVBoxLayout(left)
@@ -1884,6 +2101,8 @@ class BatchRenameDialog(QDialog):
         replace_row.addWidget(QLabel("Replace:"))
         self.replace_field = QLineEdit()
         replace_row.addWidget(self.replace_field, stretch=1)
+        self.replace_token_btn = self._make_token_button(self.replace_field)
+        replace_row.addWidget(self.replace_token_btn)
         search_layout.addLayout(replace_row)
         flags_row = QHBoxLayout()
         self.case_sensitive = QCheckBox("Case Sensitive")
@@ -1902,6 +2121,8 @@ class BatchRenameDialog(QDialog):
         affix_layout.addWidget(QLabel("Text:"))
         self.affix_field = QLineEdit()
         affix_layout.addWidget(self.affix_field, stretch=1)
+        self.affix_token_btn = self._make_token_button(self.affix_field)
+        affix_layout.addWidget(self.affix_token_btn)
         self.affix_before_ext = QCheckBox("Before ext")
         self.affix_before_ext.setToolTip("Insert suffix before known media extension (e.g. clip_v01.mov)")
         affix_layout.addWidget(self.affix_before_ext)
@@ -1947,8 +2168,10 @@ class BatchRenameDialog(QDialog):
         self.num_count_over.setToolTip(
             "Timeline tab only. 'Every clip on the timeline' numbers by position on "
             "the whole timeline when using 'Start at'. The Media Pool tab always counts shown clips.")
+        self.num_token_btn = self._make_token_button(self.num_template, include_number=True)
         grid.addWidget(QLabel("Template:"), 0, 0)
-        grid.addWidget(self.num_template, 0, 1, 1, 3)
+        grid.addWidget(self.num_template, 0, 1, 1, 2)
+        grid.addWidget(self.num_token_btn, 0, 3)
         grid.addWidget(QLabel("Placement:"), 1, 0)
         grid.addWidget(self.num_placement, 1, 1)
         grid.addWidget(QLabel("Separator:"), 1, 2)
@@ -2042,6 +2265,38 @@ class BatchRenameDialog(QDialog):
         trim_layout.addLayout(trim_opts_row)
         builder_layout.addWidget(self.trim_container)
 
+        # Trim by Delimiter
+        self.delim_container = QWidget()
+        delim_layout = QVBoxLayout(self.delim_container)
+        delim_layout.setContentsMargins(0, 0, 0, 0)
+        delim_layout.setSpacing(4)
+        delim_mode_row = QHBoxLayout()
+        delim_mode_row.addWidget(QLabel("Mode:"))
+        self.delim_mode = QComboBox()
+        for _key, label in DELIM_LABELS:
+            self.delim_mode.addItem(label)
+        delim_mode_row.addWidget(self.delim_mode, stretch=1)
+        delim_layout.addLayout(delim_mode_row)
+        delim_opts_row = QHBoxLayout()
+        delim_opts_row.addWidget(QLabel("Delimiter:"))
+        self.delim_text = QLineEdit("_")
+        self.delim_text.setMaximumWidth(60)
+        self.delim_text.setToolTip("Separator to split on, e.g. '_', '-', '.', or ' '.")
+        delim_opts_row.addWidget(self.delim_text)
+        delim_opts_row.addWidget(QLabel("Count:"))
+        self.delim_count = QSpinBox()
+        self.delim_count.setRange(1, 99)
+        self.delim_count.setValue(1)
+        self.delim_count.setToolTip("Number of delimiter-separated segments to keep or remove.")
+        delim_opts_row.addWidget(self.delim_count)
+        self.delim_keep_ext = QCheckBox("Keep extension")
+        self.delim_keep_ext.setToolTip(
+            "Preserve known media extension (e.g. .mov) and split only the clip name stem.")
+        delim_opts_row.addWidget(self.delim_keep_ext)
+        delim_opts_row.addStretch()
+        delim_layout.addLayout(delim_opts_row)
+        builder_layout.addWidget(self.delim_container)
+
         self.builder_message = QLabel("")
         self.builder_message.setStyleSheet("color: #ff6b6b;")
         self.builder_message.setWordWrap(True)
@@ -2051,8 +2306,14 @@ class BatchRenameDialog(QDialog):
         self.add_op_btn = QPushButton("Add Operation")
         self.cancel_edit_btn = QPushButton("Cancel Edit")
         self.cancel_edit_btn.setEnabled(False)
+        self.live_preview_cb = QCheckBox("Live preview")
+        self.live_preview_cb.setChecked(True)
+        self.live_preview_cb.setToolTip(
+            "Preview the operation currently in the builder before adding or applying it.")
         btn_row.addWidget(self.add_op_btn)
         btn_row.addWidget(self.cancel_edit_btn)
+        btn_row.addSpacing(8)
+        btn_row.addWidget(self.live_preview_cb)
         btn_row.addStretch()
         builder_layout.addLayout(btn_row)
         left_layout.addWidget(builder_group)
@@ -2128,7 +2389,7 @@ class BatchRenameDialog(QDialog):
         self.tabs.setTabToolTip(1, "Rename clip instances on the current timeline only")
         return self.tabs
 
-    def _preview_header(self, refresh_btn, collision_label, changed_cb, count_label):
+    def _preview_header(self, refresh_btn, collision_label, changed_cb, auto_cb, count_label):
         row = QHBoxLayout()
         row.setContentsMargins(0, 2, 0, 2)
         lbl = QLabel("Preview")
@@ -2136,6 +2397,7 @@ class BatchRenameDialog(QDialog):
         row.addWidget(lbl)
         row.addWidget(refresh_btn)
         row.addWidget(changed_cb)
+        row.addWidget(auto_cb)
         row.addWidget(count_label)
         row.addWidget(collision_label, stretch=1)
         return row
@@ -2192,11 +2454,15 @@ class BatchRenameDialog(QDialog):
 
         self.mp_refresh_btn = QPushButton("Refresh from Resolve")
         self.mp_changed_only = QCheckBox("Show changed only")
+        self.mp_auto_disambiguate = QCheckBox("Auto-number collisions")
+        self.mp_auto_disambiguate.setToolTip(
+            "Automatically append _01, _02... (before known extensions) to resolve duplicate names.")
         self.mp_change_count = QLabel("")
         self.mp_change_count.setStyleSheet("color: #999999;")
         self.mp_collision = QLabel("")
         lay.addLayout(self._preview_header(
-            self.mp_refresh_btn, self.mp_collision, self.mp_changed_only, self.mp_change_count))
+            self.mp_refresh_btn, self.mp_collision, self.mp_changed_only,
+            self.mp_auto_disambiguate, self.mp_change_count))
         self.mp_tree = _make_tree(["Type", "Color", "Original Name", "New Name"],
                                   [100, 70, 300, 300])
         lay.addWidget(self.mp_tree, stretch=1)
@@ -2263,11 +2529,15 @@ class BatchRenameDialog(QDialog):
 
         self.tl_refresh_btn = QPushButton("Refresh from Resolve")
         self.tl_changed_only = QCheckBox("Show changed only")
+        self.tl_auto_disambiguate = QCheckBox("Auto-number collisions")
+        self.tl_auto_disambiguate.setToolTip(
+            "Automatically append _01, _02... (before known extensions) to resolve duplicate names.")
         self.tl_change_count = QLabel("")
         self.tl_change_count.setStyleSheet("color: #999999;")
         self.tl_collision = QLabel("")
         header = self._preview_header(
-            self.tl_refresh_btn, self.tl_collision, self.tl_changed_only, self.tl_change_count)
+            self.tl_refresh_btn, self.tl_collision, self.tl_changed_only,
+            self.tl_auto_disambiguate, self.tl_change_count)
         self.tl_restore_btn = QPushButton("Restore Media Pool Names")
         self.tl_restore_btn.setToolTip(
             "Set the timeline clips in scope (the selected preview rows, or every "
@@ -2291,8 +2561,21 @@ class BatchRenameDialog(QDialog):
         self.add_op_btn.clicked.connect(self._on_add_operation)
         self.cancel_edit_btn.clicked.connect(self._on_cancel_edit)
         for fld in (self.search_field, self.replace_field, self.affix_field,
-                    self.num_template, self.num_separator):
+                    self.num_template, self.num_separator, self.delim_text):
             fld.returnPressed.connect(self._on_add_operation)
+            fld.textChanged.connect(self._on_builder_changed)
+        for cb in (self.case_sensitive, self.use_regex, self.affix_before_ext,
+                   self.num_before_ext, self.case_skip_ext,
+                   self.clean_ext, self.clean_seq, self.clean_sanitize,
+                   self.trim_from_end, self.trim_keep_ext, self.delim_keep_ext):
+            cb.stateChanged.connect(self._on_builder_changed)
+        for sb in (self.num_padding, self.num_increment, self.num_start,
+                   self.remove_count, self.remove_position,
+                   self.trim_length, self.delim_count):
+            sb.valueChanged.connect(self._on_builder_changed)
+        for combo in (self.num_count_over, self.case_mode, self.delim_mode):
+            combo.currentIndexChanged.connect(self._on_builder_changed)
+        self.live_preview_cb.stateChanged.connect(self._update_preview)
         self.preset_name.returnPressed.connect(self._on_save_preset)
         self.move_up_btn.clicked.connect(self._on_move_up)
         self.move_down_btn.clicked.connect(self._on_move_down)
@@ -2322,6 +2605,7 @@ class BatchRenameDialog(QDialog):
         self.mp_attr.changed.connect(self._update_preview)
         self.mp_sort.currentIndexChanged.connect(self._update_preview)
         self.mp_changed_only.stateChanged.connect(self._sync_changed_only)
+        self.mp_auto_disambiguate.stateChanged.connect(self._sync_auto_disambiguate)
         self.mp_tree.itemSelectionChanged.connect(self._update_rename_button)
 
         # Timeline tab
@@ -2333,6 +2617,7 @@ class BatchRenameDialog(QDialog):
         self.tl_skip_locked.stateChanged.connect(self._update_preview)
         self.tl_attr.changed.connect(self._update_preview)
         self.tl_changed_only.stateChanged.connect(self._sync_changed_only)
+        self.tl_auto_disambiguate.stateChanged.connect(self._sync_auto_disambiguate)
         self.tl_restore_btn.clicked.connect(self._on_restore)
         self.tl_tree.itemSelectionChanged.connect(self._update_rename_button)
 
@@ -2341,19 +2626,23 @@ class BatchRenameDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _initial_state(self):
-        self._refresh_preset_combo()
-        self._on_op_type_changed()
-        self._refresh_mp(update=False)
-        self._refresh_tl(update=False)
+        self._loading_builder = True
+        try:
+            self._refresh_preset_combo()
+            self._on_op_type_changed()
+            self._refresh_mp(update=False)
+            self._refresh_tl(update=False)
 
-        if self.default_preset:
-            for i, preset in enumerate(self.presets):
-                if preset.name == self.default_preset:
-                    self.preset_combo.setCurrentIndex(i)
-                    self._apply_preset(preset)
-                    print(f"Loaded default preset: {preset.name}")
-                    break
-        self._update_default_button()
+            if self.default_preset:
+                for i, preset in enumerate(self.presets):
+                    if preset.name == self.default_preset:
+                        self.preset_combo.setCurrentIndex(i)
+                        self._apply_preset(preset)
+                        print(f"Loaded default preset: {preset.name}")
+                        break
+            self._update_default_button()
+        finally:
+            self._loading_builder = False
         self._on_tab_changed()
 
     # ------------------------------------------------------------------
@@ -2363,14 +2652,20 @@ class BatchRenameDialog(QDialog):
     def _tab(self) -> str:
         return TAB_TIMELINE if self.tabs.currentIndex() == 1 else TAB_MEDIA_POOL
 
-    def _sync_changed_only(self, state):
+    def _sync_checkbox_pair(self, pair, state):
         checked = state == Qt.Checked.value if hasattr(Qt.Checked, "value") else bool(state)
-        for cb in (self.mp_changed_only, self.tl_changed_only):
+        for cb in pair:
             if cb.isChecked() != checked:
                 cb.blockSignals(True)
                 cb.setChecked(checked)
                 cb.blockSignals(False)
         self._update_preview()
+
+    def _sync_changed_only(self, state):
+        self._sync_checkbox_pair((self.mp_changed_only, self.tl_changed_only), state)
+
+    def _sync_auto_disambiguate(self, state):
+        self._sync_checkbox_pair((self.mp_auto_disambiguate, self.tl_auto_disambiguate), state)
 
     def _on_tab_changed(self, *_):
         tab = self._tab()
@@ -2558,17 +2853,42 @@ class BatchRenameDialog(QDialog):
             skip_locked=self.tl_skip_locked.isChecked(),
         )
 
-    def _compute(self, tab, shown, all_items=None):
-        """New names for `shown`, exactly as the preview shows them."""
+    def _preview_operations(self) -> tuple[list, str]:
+        """Operations to preview, including any unsaved builder/edit draft."""
+        if not self.live_preview_cb.isChecked():
+            return self.operations, ""
+        if self.editing_index is not None:
+            draft = self._build_op_from_fields(silent=True)
+            if draft is None:
+                return self.operations, ""
+            draft.enabled = self.operations[self.editing_index].enabled
+            ops = list(self.operations)
+            ops[self.editing_index] = draft
+            return ops, f"editing op #{self.editing_index + 1}"
+        if self._builder_dirty:
+            draft = self._build_op_from_fields(silent=True)
+            if draft is None:
+                return self.operations, ""
+            return list(self.operations) + [draft], "incl. builder preview"
+        return self.operations, ""
+
+    def _compute(self, tab, shown, all_items=None, operations=None):
+        """New names for `shown`, optionally using an explicit operation list."""
+        ops = self.operations if operations is None else operations
         now = datetime.now()
         if tab == TAB_TIMELINE:
             all_items = self.tl_all if all_items is None else all_items
             all_names = [i["name"] for i in all_items]
             full_index_of = {i["uid"]: n for n, i in enumerate(all_items)}
-            return compute_new_names(shown, self.operations, now, all_names, full_index_of)
-        all_names = (self._mp_names_for_continue()
-                     if pipeline_needs_all_names(self.operations) else [])
-        return compute_new_names(shown, self.operations, now, all_names)
+            result = compute_new_names(shown, ops, now, all_names, full_index_of)
+        else:
+            all_items = self.mp_items if all_items is None else all_items
+            all_names = (self._mp_names_for_continue()
+                         if pipeline_needs_all_names(ops) else [])
+            result = compute_new_names(shown, ops, now, all_names)
+        if self.mp_auto_disambiguate.isChecked():
+            result = resolve_collisions(shown, result, all_items=all_items, operations=ops)
+        return result
 
     # ------------------------------------------------------------------
     # Preview
@@ -2602,15 +2922,21 @@ class BatchRenameDialog(QDialog):
         tree.clear()
         collision_label.setText("")
         collision_label.setStyleSheet("")
-        new_names = self._compute(tab, shown) if self.operations else [i["name"] for i in shown]
+        preview_ops, preview_tag = self._preview_operations()
+        new_names = (self._compute(tab, shown, all_items=all_items, operations=preview_ops)
+                     if preview_ops else [i["name"] for i in shown])
         analysis = analyze_preview_names(shown, new_names, all_items=all_items,
-                                         operations=self.operations)
+                                         operations=preview_ops)
         collisions = analysis["collision_uids"]
         blanks = analysis["blank_uids"]
         unsafe = analysis["unsafe_uids"]
         changed_cnt = analysis["changed_count"]
 
-        count_label.setText(f"({changed_cnt} of {len(shown)} will change)")
+        count_text = f"({changed_cnt} of {len(shown)} will change"
+        if preview_tag:
+            count_text += f" — {preview_tag}"
+        count_text += ")"
+        count_label.setText(count_text)
         warns = []
         if collisions:
             warns.append(f"{len(analysis['collision_keys'])} collision(s) ({len(collisions)} row(s))")
@@ -2709,6 +3035,7 @@ class BatchRenameDialog(QDialog):
         if 0 <= index < len(self.operations):
             if self.editing_index is not None:
                 self._exit_edit_mode()
+            self._builder_dirty = False
             self.operations.pop(index)
             self._refresh_ops_list()
             self._update_preview()
@@ -2727,6 +3054,7 @@ class BatchRenameDialog(QDialog):
         if len(new_ops) == len(self.operations):
             if self.editing_index is not None:
                 self._exit_edit_mode()
+            self._builder_dirty = False
             self.operations = new_ops
         self._refresh_ops_list()
         self._update_preview()
@@ -2751,6 +3079,7 @@ class BatchRenameDialog(QDialog):
     def _apply_preset(self, preset: RenamePreset):
         if self.editing_index is not None:
             self._exit_edit_mode()
+        self._builder_dirty = False
         ops = []
         for d in (preset.operations or []):
             try:
@@ -2788,6 +3117,8 @@ class BatchRenameDialog(QDialog):
             (self.tl_skip_locked, "tl_skip_locked", True),
             (self.mp_changed_only, "show_changed_only", False),
             (self.tl_changed_only, "show_changed_only", False),
+            (self.mp_auto_disambiguate, "auto_disambiguate", False),
+            (self.tl_auto_disambiguate, "auto_disambiguate", False),
         ):
             widget.blockSignals(True)
             widget.setChecked(bool(extra.get(key, default_val)))
@@ -2828,6 +3159,7 @@ class BatchRenameDialog(QDialog):
         self.position_label.setVisible(is_pos)
         self.remove_position.setVisible(is_pos)
         self.trim_container.setVisible(ot == OpType.TRIM.value)
+        self.delim_container.setVisible(ot == OpType.TRIM_DELIMITER.value)
         self.num_separator.setEnabled(self.num_placement.currentIndex() != 0)
         place_key = PLACEMENT_LABELS[self.num_placement.currentIndex()][0]
         self.num_before_ext.setVisible(place_key == PLACE_AFTER)
@@ -2838,6 +3170,15 @@ class BatchRenameDialog(QDialog):
             self.num_count_over.blockSignals(False)
         self.num_count_over.setEnabled(not is_continue)
         self.builder_message.setText("")
+        self._on_builder_changed()
+
+    def _on_builder_changed(self, *_):
+        if self._loading_builder:
+            return
+        if self.editing_index is None:
+            self._builder_dirty = True
+        if self.live_preview_cb.isChecked():
+            self._update_preview()
 
     def _numbering_op_from_fields(self) -> RenameOp:
         op = RenameOp(op_type=OpType.NUMBERING)
@@ -2855,7 +3196,7 @@ class BatchRenameDialog(QDialog):
         )
         return op
 
-    def _build_op_from_fields(self) -> Optional[RenameOp]:
+    def _build_op_from_fields(self, silent: bool = False) -> Optional[RenameOp]:
         try:
             op_type = OpType(self.op_type_combo.currentText())
         except ValueError:
@@ -2863,7 +3204,8 @@ class BatchRenameDialog(QDialog):
         if op_type == OpType.NUMBERING:
             op = self._numbering_op_from_fields()
             if NUMBER_TOKEN not in op.num_template:
-                self.builder_message.setText("The template needs {n} where the number goes.")
+                if not silent:
+                    self.builder_message.setText("The template needs {n} where the number goes.")
                 return None
             return op
         op = RenameOp(op_type=op_type)
@@ -2873,7 +3215,8 @@ class BatchRenameDialog(QDialog):
             op.case_sensitive = self.case_sensitive.isChecked()
             op.use_regex = self.use_regex.isChecked()
             if not op.search_text:
-                self.builder_message.setText("The Find field is empty.")
+                if not silent:
+                    self.builder_message.setText("The Find field is empty.")
                 return None
             if op.use_regex:
                 search_probe = re.sub(r"\{[A-Za-z0-9_]+\}", "X", op.search_text)
@@ -2882,13 +3225,15 @@ class BatchRenameDialog(QDialog):
                     rx = re.compile(search_probe)
                     rx.sub(replace_probe, "X")
                 except re.error as e:
-                    self.builder_message.setText(f"Invalid regex / replacement: {e}")
+                    if not silent:
+                        self.builder_message.setText(f"Invalid regex / replacement: {e}")
                     return None
         elif op_type in (OpType.PREFIX, OpType.SUFFIX):
             op.affix_text = self.affix_field.text()
             op.affix_before_ext = self.affix_before_ext.isChecked() if op_type == OpType.SUFFIX else False
             if not op.affix_text:
-                self.builder_message.setText("The Text field is empty.")
+                if not silent:
+                    self.builder_message.setText("The Text field is empty.")
                 return None
         elif op_type == OpType.CHANGE_CASE:
             op.case_mode = CASE_LABELS[self.case_mode.currentIndex()][0]
@@ -2906,6 +3251,15 @@ class BatchRenameDialog(QDialog):
             op.trim_length = self.trim_length.value()
             op.trim_from_end = self.trim_from_end.isChecked()
             op.trim_keep_ext = self.trim_keep_ext.isChecked()
+        elif op_type == OpType.TRIM_DELIMITER:
+            op.delim_text = self.delim_text.text()
+            op.delim_mode = DELIM_LABELS[self.delim_mode.currentIndex()][0]
+            op.delim_count = self.delim_count.value()
+            op.delim_keep_ext = self.delim_keep_ext.isChecked()
+            if not op.delim_text:
+                if not silent:
+                    self.builder_message.setText("The Delimiter field is empty.")
+                return None
         return op
 
     def _on_next_free(self):
@@ -2943,59 +3297,75 @@ class BatchRenameDialog(QDialog):
         op = self._build_op_from_fields()
         if op is None:
             return
+        self.builder_message.setText("")
         if self.editing_index is not None:
             op.enabled = self.operations[self.editing_index].enabled
             self.operations[self.editing_index] = op
             self._exit_edit_mode()
         else:
             self.operations.append(op)
+            self._builder_dirty = False
         self._refresh_ops_list()
         self._update_preview()
 
     def _enter_edit_mode(self, idx: int):
         op = self.operations[idx]
-        self.editing_index = idx
-        self.op_type_combo.setCurrentIndex(list(OpType).index(op.op_type))
-        self.search_field.setText(op.search_text)
-        self.replace_field.setText(op.replace_text)
-        self.case_sensitive.setChecked(op.case_sensitive)
-        self.use_regex.setChecked(op.use_regex)
-        self.affix_field.setText(op.affix_text)
-        self.affix_before_ext.setChecked(op.affix_before_ext)
-        self.remove_count.setValue(max(1, op.remove_count))
-        self.remove_position.setValue(op.remove_position)
-        self.num_template.setText(op.num_template)
-        self.num_placement.setCurrentIndex(
-            [k for k, _ in PLACEMENT_LABELS].index(op.num_placement)
-            if op.num_placement in dict(PLACEMENT_LABELS) else 0)
-        self.num_before_ext.setChecked(op.num_before_ext)
-        self.num_separator.setText(op.num_separator)
-        self.num_padding.setValue(op.num_padding)
-        self.num_increment.setValue(op.num_increment)
-        self.num_start.setValue(op.num_start)
-        self.num_start_mode.setCurrentIndex(1 if op.num_start_mode == START_CONTINUE else 0)
-        self.num_count_over.setCurrentIndex(1 if op.num_count_over == COUNT_TIMELINE else 0)
-        self.case_mode.setCurrentIndex(
-            [k for k, _ in CASE_LABELS].index(op.case_mode)
-            if op.case_mode in dict(CASE_LABELS) else 0)
-        self.case_skip_ext.setChecked(op.case_skip_ext)
-        self.clean_ext.setChecked(op.clean_extension)
-        self.clean_seq.setChecked(op.clean_seq_range)
-        self.clean_sanitize.setChecked(op.clean_sanitize)
-        self.trim_length.setValue(max(1, op.trim_length))
-        self.trim_from_end.setChecked(op.trim_from_end)
-        self.trim_keep_ext.setChecked(op.trim_keep_ext)
-        self.add_op_btn.setText("Apply Edit")
-        self.cancel_edit_btn.setEnabled(True)
-        self._on_op_type_changed()
+        self._loading_builder = True
+        try:
+            self.editing_index = idx
+            self.op_type_combo.setCurrentIndex(list(OpType).index(op.op_type))
+            self.search_field.setText(op.search_text)
+            self.replace_field.setText(op.replace_text)
+            self.case_sensitive.setChecked(op.case_sensitive)
+            self.use_regex.setChecked(op.use_regex)
+            self.affix_field.setText(op.affix_text)
+            self.affix_before_ext.setChecked(op.affix_before_ext)
+            self.remove_count.setValue(max(1, op.remove_count))
+            self.remove_position.setValue(op.remove_position)
+            self.num_template.setText(op.num_template)
+            self.num_placement.setCurrentIndex(
+                [k for k, _ in PLACEMENT_LABELS].index(op.num_placement)
+                if op.num_placement in dict(PLACEMENT_LABELS) else 0)
+            self.num_before_ext.setChecked(op.num_before_ext)
+            self.num_separator.setText(op.num_separator)
+            self.num_padding.setValue(op.num_padding)
+            self.num_increment.setValue(op.num_increment)
+            self.num_start.setValue(op.num_start)
+            self.num_start_mode.setCurrentIndex(1 if op.num_start_mode == START_CONTINUE else 0)
+            self.num_count_over.setCurrentIndex(1 if op.num_count_over == COUNT_TIMELINE else 0)
+            self.case_mode.setCurrentIndex(
+                [k for k, _ in CASE_LABELS].index(op.case_mode)
+                if op.case_mode in dict(CASE_LABELS) else 0)
+            self.case_skip_ext.setChecked(op.case_skip_ext)
+            self.clean_ext.setChecked(op.clean_extension)
+            self.clean_seq.setChecked(op.clean_seq_range)
+            self.clean_sanitize.setChecked(op.clean_sanitize)
+            self.trim_length.setValue(max(1, op.trim_length))
+            self.trim_from_end.setChecked(op.trim_from_end)
+            self.trim_keep_ext.setChecked(op.trim_keep_ext)
+            self.delim_text.setText(op.delim_text)
+            self.delim_mode.setCurrentIndex(
+                [k for k, _ in DELIM_LABELS].index(op.delim_mode)
+                if op.delim_mode in dict(DELIM_LABELS) else 0)
+            self.delim_count.setValue(max(1, op.delim_count))
+            self.delim_keep_ext.setChecked(op.delim_keep_ext)
+            self.add_op_btn.setText("Apply Edit")
+            self.cancel_edit_btn.setEnabled(True)
+            self._on_op_type_changed()
+        finally:
+            self._loading_builder = False
+        if self.live_preview_cb.isChecked():
+            self._update_preview()
 
     def _exit_edit_mode(self):
         self.editing_index = None
+        self._builder_dirty = False
         self.add_op_btn.setText("Add Operation")
         self.cancel_edit_btn.setEnabled(False)
 
     def _on_cancel_edit(self):
         self._exit_edit_mode()
+        self._update_preview()
 
     def _on_edit_operation(self):
         idx = self._get_selected_op_index()
@@ -3034,6 +3404,7 @@ class BatchRenameDialog(QDialog):
     def _on_clear_operations(self):
         if self.editing_index is not None:
             self._exit_edit_mode()
+        self._builder_dirty = False
         self.operations.clear()
         self._refresh_ops_list()
         self._update_preview()
@@ -3085,6 +3456,20 @@ class BatchRenameDialog(QDialog):
             return None
         return shown, self.tl_all
 
+    def _confirm_collisions(self, affected_count: int, group_count: int) -> bool:
+        """Warn before renaming when colliding target names exist."""
+        reply = QMessageBox.warning(
+            self,
+            "Name Collisions Detected",
+            f"{affected_count} clip(s) across {group_count} collision group(s) would "
+            "end up with duplicate names.\n\n"
+            "Enable 'Auto-number collisions' to append _01, _02... automatically, "
+            "or proceed anyway?",
+            QMessageBox.Ok | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+        return reply == QMessageBox.Ok
+
     def _on_rename(self):
         if not self.operations:
             self._status("Add an operation first.", error=True)
@@ -3114,7 +3499,7 @@ class BatchRenameDialog(QDialog):
                 return
             shown = self._mp_shown_from(self.mp_items)
             all_items = self.mp_items
-            new_names = self._compute(tab, shown)
+            new_names = self._compute(tab, shown, all_items)
 
         pairs = list(zip(shown, new_names))
         if selected_uids:
@@ -3124,7 +3509,11 @@ class BatchRenameDialog(QDialog):
             return
         analysis = analyze_preview_names(shown, new_names, all_items=all_items,
                                          operations=self.operations)
-        if analysis["collision_keys"]:
+        affected_collisions = analysis["collision_uids"] & {i["uid"] for i, _ in pairs}
+        if affected_collisions:
+            if not self._confirm_collisions(len(affected_collisions), len(analysis["collision_keys"])):
+                self._status("Rename cancelled due to name collisions.", error=True)
+                return
             print("WARNING: name collisions detected. Proceeding anyway.")
 
         record, failed = execute_rename(
@@ -3210,6 +3599,7 @@ class BatchRenameDialog(QDialog):
             "tl_skip_disabled": self.tl_skip_disabled.isChecked(),
             "tl_skip_locked": self.tl_skip_locked.isChecked(),
             "show_changed_only": self.mp_changed_only.isChecked(),
+            "auto_disambiguate": self.mp_auto_disambiguate.isChecked(),
         }
         preset = RenamePreset(
             name=name, operations=[serialize_op(op) for op in self.operations],
