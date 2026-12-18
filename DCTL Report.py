@@ -21,7 +21,7 @@
 """
 DCTL Report
 ===========
-Version: 1.3
+Version: 1.4
 
 Scans the currently-open DaVinci Resolve project (or an offline .drp / .drt
 file) for every LUT, DCTL (including encrypted .dctle and recursive #include
@@ -1263,8 +1263,8 @@ def scan_drp(drp_path: str, all_timeline_names: list,
                 index_streams.append((raw_bytes, bodies))
 
         drp_uuid_map = build_drp_uuid_map(index_streams, seq_uuids, all_timeline_names)
-        merged_uuid_map = {k.lower(): v for k, v in uuid_to_name.items()}
-        merged_uuid_map.update(drp_uuid_map)
+        merged_uuid_map = dict(drp_uuid_map)
+        merged_uuid_map.update({k.lower(): v for k, v in uuid_to_name.items()})
 
         for inner_name, raw_bytes, decompressed_bodies in decoded_streams:
             source = f"DRP/{inner_name}"
@@ -1937,7 +1937,18 @@ if _PYSIDE6_ERROR is None:
             if not in_scope:
                 return
             scope_names = [n for n, _ in in_scope]
-            all_names = [n for n, _ in all_project_timelines(self.project)]
+            all_timelines = all_project_timelines(self.project)
+            all_names = [n for n, _ in all_timelines]
+            uuid_to_name = {}
+            for _name, _tl in all_timelines:
+                uid_getter = getattr(_tl, "GetUniqueId", None)
+                if callable(uid_getter):
+                    try:
+                        _uid = str(uid_getter() or "").strip()
+                        if _uid:
+                            uuid_to_name[_uid.lower()] = _name
+                    except Exception:
+                        pass
 
             self._set_busy(True)
             self.result = None
@@ -1976,7 +1987,7 @@ if _PYSIDE6_ERROR is None:
                     self.progress.setValue(55)
                     QApplication.processEvents()
                     raw_refs = scan_drp(
-                        drp_path, all_names, {}, self.zstd_module,
+                        drp_path, all_names, uuid_to_name, self.zstd_module,
                         errors_out=errors, failed_counter=failed_counter)
                     scanned_names = all_names if not errors else []
                     source_desc = drp_path

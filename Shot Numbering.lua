@@ -20,7 +20,7 @@
 --
 
 -- Unified Shot Numbering script for DaVinci Resolve timelines
--- Version: 2.0
+-- Version: 2.1
 -- Supports three numbering targets:
 --   1. Timeline Clip Name (TimelineItem:SetName, DaVinci Resolve 20.2+)
 --      Each timeline instance is renamed independently without modifying the Media Pool.
@@ -37,7 +37,7 @@
 -- is chosen and nothing (or no video clip) is selected, the script aborts safely
 -- without modifying any clips, metadata, or markers.
 
-local SCRIPT_VERSION = "2.0"
+local SCRIPT_VERSION = "2.1"
 local PREFS_KEY = "ResolveConformTools.ShotNumbering"
 local LEGACY_CLIPNAME_PREFS_KEY = "ResolveConformTools.ShotNumberingClipName"
 
@@ -81,14 +81,18 @@ local CLONE_CLIP_PROPERTIES = {
     "Alpha mode",
     "Data Level",
     "Input Color Space",
+    "Input Gamma",
+    "IDT",
     "Input LUT",
     "Input Sizing Preset",
-    "Slate TC",
     "FPS",
     "Field Dominance",
+    "Enable Deinterlacing",
     "Drop frame",
     "Audio Offset",
     "Super Scale",
+    "SuperScale Noise Reduction",
+    "SuperScale Sharpness",
 }
 
 -- Get Resolve API and Fusion object
@@ -289,7 +293,7 @@ function GetOrderedTimelineItems(tl, skipDisabled)
                     for _, item in ipairs(trackItems) do
                         local itemType = nil
                         pcall(function() itemType = item:GetType() end)
-                        if itemType ~= "transition" then
+                        if itemType ~= "transition" and itemType ~= "generator" then
                             if not (skipDisabled and not isClipEnabled(item)) then
                                 table.insert(allItems, {
                                     item = item,
@@ -560,6 +564,16 @@ function ClearMarkersByNote(noteToClear, itemList)
 end
 
 
+-- Set the 'Shot' metadata field using the documented 1-arg dict form, falling back to 2-arg form.
+local function setShotMetadata(mpi, value)
+    if mpi == nil then return false end
+    local ok, res = pcall(function() return mpi:SetMetadata({ Shot = value }) end)
+    if ok and res then return true end
+    ok, res = pcall(function() return mpi:SetMetadata("Shot", value) end)
+    return ok and res == true
+end
+
+
 -- Function to clear 'Shot' metadata (kept for direct callers; Main overwrites in place).
 function ClearShotMetadata(itemList)
     local items = itemList or GetOrderedTimelineItems()
@@ -571,7 +585,7 @@ function ClearShotMetadata(itemList)
         if mediaPoolItem then
             local currentShot = mediaPoolItem:GetMetadata("Shot")
             if currentShot and currentShot ~= "" then
-                if mediaPoolItem:SetMetadata("Shot", "") then
+                if setShotMetadata(mediaPoolItem, "") then
                     clearedCount = clearedCount + 1
                 else
                     print(string.format("  WARNING: Failed to clear Shot value '%s' from clip '%s'",
@@ -2744,7 +2758,7 @@ function Main()
 
             local function applyToMediaPoolItem(mpi, mpiKey, timelineItem, clipInfoStr, shotStr, labelPrefix)
                 if targetMode == MODE_MEDIAPOOL_SHOT then
-                    if mpi:SetMetadata("Shot", shotStr) then
+                    if setShotMetadata(mpi, shotStr) then
                         print(string.format("%s %s Shot to '%s'", labelPrefix, clipInfoStr, shotStr))
                         modifiedCount = modifiedCount + 1
                         return true
@@ -2846,7 +2860,7 @@ function Main()
                                     duplicatedCount = duplicatedCount + 1
                                     local valArg = (targetMode == MODE_MEDIAPOOL_SHOT) and currentSequentialShotString or shotNumberStr
                                     if targetMode == MODE_MEDIAPOOL_SHOT then
-                                        if dupMpi:SetMetadata("Shot", valArg) then
+                                        if setShotMetadata(dupMpi, valArg) then
                                             print(string.format("Duplicated & Set %s Shot to '%s' (%s)", clipInfoStr, valArg, tostring(placeNote)))
                                             modifiedCount = modifiedCount + 1
                                         else

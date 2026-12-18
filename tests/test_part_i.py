@@ -480,6 +480,24 @@ finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+# Phase 1: exact uuid_to_name overrides heuristic drp_uuid_map
+print("\nPhase 1: scan_drp uuid_to_name precedence")
+import zipfile
+_tmp_drp = tempfile.mkdtemp(prefix="rct_drp_uuid_")
+try:
+    _drp_file = os.path.join(_tmp_drp, "test.drp")
+    with zipfile.ZipFile(_drp_file, "w") as _zf:
+        _zf.writestr("SeqContainer/11111111-2222-3333-4444-555555555555.xml",
+                     "<xml>foo.cube</xml>")
+    _r_uuid = ns["scan_drp"](
+        _drp_file, ["ExactTimeline"],
+        {"11111111-2222-3333-4444-555555555555": "ExactTimeline"},
+        None)
+    check("scan_drp attributes SeqContainer ref via uuid_to_name",
+          any("ExactTimeline" in r.timelines for r in _r_uuid), True)
+finally:
+    shutil.rmtree(_tmp_drp, ignore_errors=True)
+
 # ---------------------------------------------------------------------------
 
 print("")

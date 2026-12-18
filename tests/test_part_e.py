@@ -52,6 +52,7 @@ WANTED = [
     "item_uid", "linked_others", "trim_api_available", "plan_trim", "gap_around",
     "apply_trim", "transition_handle_need", "record_to_source_frames",
     "track_transitions", "is_transition_item", "plan_lift", "span_is_free",
+    "_parse_fps", "write_manifest", "normalised_markers", "capture_item_state",
 ]
 
 
@@ -98,13 +99,17 @@ def extract(path, names):
         consts.append(n)
 
     nodes = [n for n in tree.body
-             if isinstance(n, ast.FunctionDef) and n.name in names]
+             if (isinstance(n, ast.FunctionDef) and n.name in names)
+             or (isinstance(n, ast.ClassDef) and n.name == "ItemState")]
     found = {n.name for n in nodes}
     missing = set(names) - found
     if missing:
         raise SystemExit(f"not found in source: {sorted(missing)}")
 
-    ns = {"print": print, "json": json}
+    import re as _re
+    from dataclasses import dataclass as _dataclass, field as _field
+    ns = {"print": print, "json": json, "re": _re,
+          "dataclass": _dataclass, "field": _field}
     module = ast.Module(body=consts + nodes, type_ignores=[])
     exec(compile(module, path, "exec",
                  flags=__future__.annotations.compiler_flag), ns)
@@ -689,8 +694,11 @@ class RetimeClip:
 
 
 def speed_of(record_frames, source_frames, props=None):
-    """Report just the speed for a clip of the given timeline/source lengths."""
+    """Report just the speed for a clip of the given timeline/source lengths (pre-21.1 fallback)."""
     item = RetimeItem(0, record_frames, 0, source_frames, props)
+    if not (props and "Speed" in props):
+        # Hide GetSpeed so the pre-21.1 duration-ratio fallback is exercised.
+        item.GetSpeed = None
     return is_clip_retimed(RetimeClip(item))
 
 
@@ -1094,6 +1102,70 @@ check("crossing shift grows right before shrinking left",
       (ok_t, _tri.calls, all(d > 0 for d in _tri.durations), a_s, a_e),
       (True, [("R", 0), ("L", 35)], True, 115, 149))
 
+
+print("\n== Phase 1: GetSpeed-first, DF FPS parse, SetThirdPartyMetadata dict, multi-layer/OFX protection ==")
+mixed_fps_item = RetimeItem(0, 100, 0, 200, {"Speed": "100.0"})
+check("50fps-on-25fps clip at 100% GetSpeed is NOT flagged as retimed",
+      is_clip_retimed(RetimeClip(mixed_fps_item)), (False, None, False))
+_parse_fps = ns["_parse_fps"]
+check("_parse_fps handles '29.97 DF'", _parse_fps("29.97 DF"), 29.97)
+check("_parse_fps handles '24'", _parse_fps("24"), 24.0)
+
+class _DictOnlyMPI:
+    def __init__(self):
+        self.calls = []
+    def SetThirdPartyMetadata(self, payload):
+        if not isinstance(payload, dict):
+            raise TypeError("dict expected")
+        self.calls.append(payload)
+        return True
+
+class _FakeManifestTL:
+    def __init__(self, mpi):
+        self._mpi = mpi
+        self._markers = {}
+    def GetMediaPoolItem(self):
+        return self._mpi
+    def GetMarkers(self):
+        return dict(self._markers)
+    def AddMarker(self, frame, color, name, note, dur, custom):
+        self._markers[frame] = {"color": color, "name": name, "note": note, "duration": dur, "customData": custom}
+        return True
+
+_dmpi = _DictOnlyMPI()
+_res_wm = ns["write_manifest"](_FakeManifestTL(_dmpi), {"run_counter": 1, "sources": [], "runs": []})
+check("write_manifest writes ThirdPartyMetadata using 1-arg dict form",
+      (_res_wm["metadata"], len(_dmpi.calls), isinstance(_dmpi.calls[0], dict)),
+      (True, 1, True))
+
+class _Layer2GradeItem:
+    def GetName(self): return "l2"
+    def GetClipColor(self): return ""
+    def GetFlagList(self): return []
+    def GetMarkers(self): return {}
+    def GetClipEnabled(self): return True
+    def GetFusionCompCount(self): return 0
+    def GetVersionNameList(self, vt): return ["Default"]
+    def GetLinkedItems(self): return []
+    def GetNodeGraph(self, layer=1):
+        class _NG:
+            def __init__(self, n): self._n = n
+            def GetNumNodes(self): return self._n
+            def GetLUT(self, _i): return ""
+            def GetToolsInNode(self, _i): return []
+        return _NG(2 if layer == 2 else 1)
+
+_st_l2 = ns["capture_item_state"](_Layer2GradeItem(), 1)
+check("capture_item_state detects grade on node stack layer 2", _st_l2.has_grade, True)
+
+class _OfxItem(_Layer2GradeItem):
+    def GetNodeGraph(self, layer=1):
+        return None
+    def GetEffects(self, cat):
+        return [object()] if cat == "ofx" else []
+
+_st_ofx = ns["capture_item_state"](_OfxItem(), 1)
+check("capture_item_state detects Edit-page OFX effect", _st_ofx.has_effects, True)
 
 # ---------------------------------------------------------------------------
 

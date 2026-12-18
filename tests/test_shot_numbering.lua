@@ -778,7 +778,14 @@ local function NewProxyMPI(name, uid)
         if k == nil then return cloneTable(sharedMeta) end
         return sharedMeta[k]
     end
-    function p:SetMetadata(k, v) sharedMeta[k] = v; return true end
+    function p:SetMetadata(k, v)
+        if type(k) == "table" then
+            for mk, mv in pairs(k) do sharedMeta[mk] = mv end
+        else
+            sharedMeta[k] = v
+        end
+        return true
+    end
     return p
 end
 local p1 = NewProxyMPI("clipProxy", "shared-uid-999")
@@ -1361,7 +1368,7 @@ local tl48 = NewTimeline("OptCloneTL", { s48_1, s48_2, s48_3 })
 run("optimized cloning", tl48, cfgShot{ duplicateMediaPool = true }, mp48)
 local dup48 = s48_2:GetMediaPoolItem()
 check("src 0-arg GetClipProperty called once (snapshot reused for both duplicates)", src48.getProp0ArgCalls, 1)
-check("dup SetMetadata(dict) used once for cloned metadata", dup48.setMetaDictCalls, 1)
+check("dup SetMetadata(dict) used twice (cloned metadata + Shot)", dup48.setMetaDictCalls, 2)
 check("dup inherited Scene = 12", dup48:GetMetadata("Scene"), "12")
 check("dup inherited Take = 4", dup48:GetMetadata("Take"), "4")
 check("dup ThirdPartyMetadata copied", dup48:GetThirdPartyMetadata("Note"), "custom3p")
@@ -1908,6 +1915,29 @@ check("negative leftOffset skipped 3-arg AddTake; final call rebased to 1003..10
       and takeCalls[1].s == nil
       and takeCalls[2].s == 2 and takeCalls[2].e == 7
       and takeCalls[3].s == 1003 and takeCalls[3].e == 1008, true)
+end
+
+print("\n=== 62. Phase 1: generator skip, ACES/RCM clone props, dict SetMetadata ===")
+do
+local mp62 = NewMediaPool{ dedupInBin = true, allowMoveClips = true }
+local src62 = NewMediaPoolItem("Plate62.mov", {
+    props = { ["Input Color Space"] = "ARRI LogC4", ["Input Gamma"] = "LogC4", IDT = "ARRI LogC4", ["Enable Deinterlacing"] = "1" },
+})
+mp62:GetRootFolder():_addClip(src62)
+local c62a = NewTimelineItem(src62, 1, 0, 20)
+local gen62 = NewTimelineItem(nil, 1, 20, 10)
+gen62.GetType = function() return "generator" end
+local c62b = NewTimelineItem(src62, 1, 30, 20)
+local tl62 = NewTimeline("Phase1TL", { c62a, gen62, c62b })
+local env62 = run("phase1 generator + clone props", tl62, cfgShot{ duplicateMediaPool = true }, mp62)
+local d62 = env62.GetOrderedTimelineItems(env62.GetActiveTimeline(), false)
+check("generator filtered out of GetOrderedTimelineItems", #d62, 2)
+local dup62 = d62[2].item:GetMediaPoolItem()
+check("second clip got 0020 (generator did not burn a number)", dup62:GetMetadata("Shot"), "0020")
+check("dup cloned Input Gamma", dup62:GetClipProperty("Input Gamma"), "LogC4")
+check("dup cloned IDT", dup62:GetClipProperty("IDT"), "ARRI LogC4")
+check("dup cloned Enable Deinterlacing", dup62:GetClipProperty("Enable Deinterlacing"), "1")
+check("dict SetMetadata used for Shot write", dup62.setMetaDictCalls >= 1, true)
 end
 
 print("\n" .. string.rep("=", 66))

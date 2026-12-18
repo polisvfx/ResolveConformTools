@@ -373,6 +373,16 @@ if tl:
     else:
         print("  pick: None (nothing selected, no clip under playhead)")
 
+print("\n--- Phase 1: GetType() filters transitions and generators ---")
+v1_clip = Item("V1_clip", "video", 1, 100)
+v1_clip.GetType = lambda: "video"
+v2_trans = Item("V2_trans", "video", 2, 100)
+v2_trans.GetType = lambda: "transition"
+v2_gen = Item("V2_adj", "video", 2, 100)
+v2_gen.GetType = lambda: "generator"
+case("ignores transition and generator on V2 in favor of V1 video clip",
+     Timeline([v2_trans, v2_gen, v1_clip]), v1_clip, want_count=1)
+
 print("\n" + ("RESULT: PASS" if not fails
               else f"RESULT: FAIL ({len(fails)}): {fails}"))
 sys.exit(0 if not fails else 1)

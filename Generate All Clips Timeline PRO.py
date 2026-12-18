@@ -20,7 +20,7 @@
 #
 """
 Generate All Clips Timeline PRO
-Version: 3.4
+Version: 3.5
 
 Two modes.
 
@@ -63,6 +63,7 @@ import csv
 import io
 import json
 import math
+import re
 import os
 import sys
 import tempfile
@@ -75,7 +76,7 @@ from typing import Optional
 # Keep in step with the "Version:" line in the module docstring above — the repo
 # convention is that the docstring is authoritative, this is what gets recorded
 # into the manifest so an old timeline says which build last touched it.
-TOOL_VERSION = "3.4"
+TOOL_VERSION = "3.5"
 PREFS_KEY = "ResolveConformTools.GenAllClipsPRO.prefs"
 DEFAULT_PULL_HANDLES = 0
 MIN_FRAME_DIFF = 3
@@ -304,6 +305,7 @@ class ItemState:
     fusion_comp_count: int = 0
     version_names: list = field(default_factory=list)
     has_grade: bool = False
+    has_effects: bool = False
     remote_version_names: list = field(default_factory=list)
     linked_item_count: int = 0
     track_index: int = 1
@@ -328,12 +330,30 @@ class ClipDiff:
 # XML Retime Analysis
 # ---------------------------------------------------------------------------
 
+def _parse_fps(raw) -> Optional[float]:
+    """Parse Resolve timelineFrameRate strings including '29.97 DF'."""
+    if raw is None or raw == "":
+        return None
+    m = re.match(r"(\d+(?:\.\d+)?)", str(raw).strip())
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def export_timeline_to_xml(timeline) -> Optional[str]:
     """Export a timeline to FCP 7 XML in a temp file. Returns the file path or None."""
     try:
         fd, temp_path = tempfile.mkstemp(suffix=".xml", prefix="resolve_export_")
         os.close(fd)
-        success = timeline.Export(temp_path, resolve.EXPORT_FCP_7_XML)  # noqa: F821
+        export_none = getattr(resolve, "EXPORT_NONE", 0)  # noqa: F821
+        try:
+            success = timeline.Export(temp_path, resolve.EXPORT_FCP_7_XML, export_none)  # noqa: F821
+        except TypeError:
+            success = timeline.Export(temp_path, resolve.EXPORT_FCP_7_XML)  # noqa: F821
         if success:
             print(f"  Exported timeline XML to: {temp_path}")
             return temp_path
@@ -900,8 +920,11 @@ def check_retime_properties(clip: TimelineClipData) -> tuple[bool, Optional[floa
     return (False, None, False)
 
 
-def is_clip_retimed(clip: TimelineClipData) -> tuple[bool, Optional[float], bool]:
-    """Comprehensive retime detection: duration comparison + property check.
+def is_clip_retimed(clip: TimelineClipData,
+                    speed_pct: Optional[float] = None,
+                    clip_fps: Optional[float] = None,
+                    timeline_fps: Optional[float] = None) -> tuple[bool, Optional[float], bool]:
+    """Comprehensive retime detection: GetSpeed() first, duration ratio fallback.
 
     Returns: (is_retimed, retime_percentage, is_non_linear)
     """
@@ -909,23 +932,41 @@ def is_clip_retimed(clip: TimelineClipData) -> tuple[bool, Optional[float], bool
         print("Warning: Invalid clip object in is_clip_retimed")
         return (False, None, False)
 
-    # Safely get durations
+    # Check frame hold (source_duration == 0) before trusting GetSpeed() == 100%
     try:
         timeline_duration = clip.clip.GetEnd() - clip.clip.GetStart()
         source_duration = clip.clip.GetSourceEndFrame() - clip.clip.GetSourceStartFrame()
+        have_durs = True
     except Exception:
-        print(f"Warning: Could not calculate durations for clip: {clip.name}")
-        return check_retime_properties(clip)
+        timeline_duration = 0
+        source_duration = None
+        have_durs = False
 
-    # Guard against division by zero (true frame hold has sourceDuration == 0; reversed is negative)
-    if source_duration == 0:
+    if have_durs and source_duration == 0:
         print(f"Warning: Source duration is {source_duration} for clip: {clip.name} (likely frame hold)")
         return (True, 0.0, False)
+
+    # Prefer TimelineItem.GetSpeed() (Resolve 21.1+) when available: exact and
+    # immune to mixed-FPS source-vs-timeline duration ratios.
+    if speed_pct is None:
+        speed_pct = item_speed_percent(clip.clip)
+    if speed_pct is not None:
+        if abs(speed_pct - 100.0) > 0.01:
+            print(f"Detected retimed clip via GetSpeed: {clip.name} at {speed_pct:g}%")
+            return (True, speed_pct, False)
+        return (False, None, False)
+
+    # Pre-21.1 fallback: compare timeline duration against source duration.
+    if not have_durs:
+        print(f"Warning: Could not calculate durations for clip: {clip.name}")
+        return (False, None, False)
     if timeline_duration <= 0:
         print(f"Warning: Timeline duration is {timeline_duration} for clip: {clip.name}")
-        return check_retime_properties(clip)
+        return (False, None, False)
 
     abs_source = abs(source_duration)
+    if clip_fps and timeline_fps and clip_fps > 0 and timeline_fps > 0:
+        abs_source = abs_source * (timeline_fps / clip_fps)
     frame_diff = abs(timeline_duration - abs_source)
     retime_percentage = (abs_source / timeline_duration) * 100
     percent_diff = abs(retime_percentage - 100)
@@ -934,8 +975,7 @@ def is_clip_retimed(clip: TimelineClipData) -> tuple[bool, Optional[float], bool
         print(f"Detected retimed clip: {clip.name} with speed: {retime_percentage:.1f}%")
         return (True, retime_percentage, False)
 
-    # Fall back to property checks
-    return check_retime_properties(clip)
+    return (False, None, False)
 
 
 # ---------------------------------------------------------------------------
@@ -1247,10 +1287,19 @@ def write_manifest(timeline, manifest: dict) -> dict:
         if mpi is not None:
             writer = getattr(mpi, "SetThirdPartyMetadata", None)
             if callable(writer):
+                wrote = False
                 try:
-                    result["metadata"] = bool(writer(MANIFEST_KEY, encoded))
+                    wrote = bool(writer({MANIFEST_KEY: encoded}))
+                except TypeError:
+                    wrote = False
                 except Exception:
-                    result["metadata"] = False
+                    wrote = False
+                if not wrote:
+                    try:
+                        wrote = bool(writer(MANIFEST_KEY, encoded))
+                    except Exception:
+                        wrote = False
+                result["metadata"] = wrote
 
     markers = normalised_markers(timeline)
     existing = find_manifest_marker_frame(markers)
@@ -1655,7 +1704,8 @@ def collect_desired_clips(
                                 start_frame=track_item.GetStart(),
                                 track_index=track_idx,
                             )
-                            is_retimed, retime_pct, is_non_linear = is_clip_retimed(temp_clip)
+                            is_retimed, retime_pct, is_non_linear = is_clip_retimed(
+                                temp_clip, speed_pct=item_speed)
                             if is_retimed:
                                 print(f"  FOUND RETIMED CLIP: {item_name}")
                                 if retime_pct is not None:
@@ -2989,11 +3039,9 @@ def run_workflow(
         if not raw_fps:
             continue
         _timeline_fps_str = str(raw_fps)
-        try:
-            _timeline_fps = float(_timeline_fps_str)
+        _timeline_fps = _parse_fps(_timeline_fps_str)
+        if _timeline_fps is not None:
             break
-        except (TypeError, ValueError):
-            _timeline_fps = None
     print(f"Timeline FPS: {_timeline_fps_str or '<unknown>'}")
 
     _timeline_start = 0
@@ -3451,29 +3499,57 @@ def capture_item_state(item, track_index: int) -> ItemState:
     if not state.has_grade:
         ng_fn = getattr(item, "GetNodeGraph", None)
         if callable(ng_fn):
-            try:
-                ng = ng_fn()
-            except Exception:
-                ng = None
-            if ng is not None:
+            def _graph_has_grade(ng_obj) -> bool:
+                if ng_obj is None:
+                    return False
                 try:
-                    num_nodes = int(getattr(ng, "GetNumNodes", lambda: 1)() or 1)
+                    num_nodes = int(getattr(ng_obj, "GetNumNodes", lambda: 1)() or 1)
                     if num_nodes > 1:
-                        state.has_grade = True
+                        return True
                 except Exception:
                     pass
-                if not state.has_grade:
+                try:
+                    if getattr(ng_obj, "GetLUT", lambda _i: "")(1):
+                        return True
+                except Exception:
+                    pass
+                try:
+                    if getattr(ng_obj, "GetToolsInNode", lambda _i: [])(1):
+                        return True
+                except Exception:
+                    pass
+                return False
+
+            try:
+                ng_l1 = ng_fn()
+            except Exception:
+                ng_l1 = None
+            if _graph_has_grade(ng_l1):
+                state.has_grade = True
+            else:
+                for layer_idx in range(2, 10):
                     try:
-                        if getattr(ng, "GetLUT", lambda _i: "")(1):
-                            state.has_grade = True
+                        ng_ln = ng_fn(layer_idx)
+                    except TypeError:
+                        break
                     except Exception:
-                        pass
-                if not state.has_grade:
-                    try:
-                        if getattr(ng, "GetToolsInNode", lambda _i: [])(1):
-                            state.has_grade = True
-                    except Exception:
-                        pass
+                        break
+                    if ng_ln is None:
+                        break
+                    if _graph_has_grade(ng_ln):
+                        state.has_grade = True
+                        break
+
+    eff_fn = getattr(item, "GetEffects", None)
+    if callable(eff_fn):
+        for cat in ("ofx", "fusion"):
+            try:
+                effs = eff_fn(cat) or []
+            except Exception:
+                effs = []
+            if effs:
+                state.has_effects = True
+                break
 
     if not state.has_grade:
         cdl_fn = getattr(item, "GetCDL", None)
@@ -4241,11 +4317,9 @@ def run_update_workflow(
         except Exception:
             raw = None
         if raw:
-            try:
-                timeline_fps = float(raw)
+            timeline_fps = _parse_fps(raw)
+            if timeline_fps is not None:
                 break
-            except (TypeError, ValueError):
-                timeline_fps = None
 
     timeline_start = 0
     start_getter = getattr(target, "GetStartFrame", None)
@@ -5083,6 +5157,7 @@ def run_update_workflow(
 
         loses_work = (
             state.has_grade
+            or state.has_effects
             or state.fusion_comp_count > 0
             or len(state.version_names) > 1
             or len(state.remote_version_names) > 1

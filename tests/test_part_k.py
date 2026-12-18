@@ -880,5 +880,81 @@ res_blanks = br.resolve_collisions(col_blanks, ["", "  ", "C", "C"], operations=
 check("resolve_collisions leaves blank names untouched while resolving others",
       res_blanks, ["", "  ", "C_01", "C_02"])
 
+# Phase 1: GetParentFolder {bin}, audio undo via GetItemsByUniqueIds, Compound/Fusion filter, generator skip
+class _FolderStub:
+    def __init__(self, name): self._name = name
+    def GetName(self): return self._name
+
+class _BinMPI:
+    def __init__(self, name, uid, bin_name):
+        self._name, self._uid, self._bin = name, uid, _FolderStub(bin_name)
+    def GetName(self): return self._name
+    def GetUniqueId(self): return self._uid
+    def GetParentFolder(self): return self._bin
+    def GetClipProperty(self, k=None): return {"Type": "Video"}.get(k, "") if k else {"Type": "Video"}
+    def GetMetadata(self, k=None): return "" if k else {}
+
+class _TlAudioItem:
+    def __init__(self, name, uid, track_type, track_idx, start, mpi=None, item_type="video"):
+        self._name, self._uid, self._tt, self._ti = name, uid, track_type, track_idx
+        self._start, self._mpi, self._type = start, mpi, item_type
+    def GetName(self): return self._name
+    def SetName(self, n): self._name = n; return True
+    def GetUniqueId(self): return self._uid
+    def GetTrackTypeAndIndex(self): return [self._tt, self._ti]
+    def GetStart(self): return self._start
+    def GetEnd(self): return self._start + 25
+    def GetLeftOffset(self): return 0
+    def GetMediaPoolItem(self): return self._mpi
+    def GetType(self): return self._type
+    def GetClipEnabled(self): return True
+
+_bmpi = _BinMPI("ShotA.mov", "mpi-a", "HeroPlates")
+_tl_v = _TlAudioItem("ShotA.mov", "tv-1", "video", 1, 0, mpi=_bmpi, item_type="video")
+_tl_g = _TlAudioItem("TitleGen", "tg-1", "video", 1, 25, mpi=_bmpi, item_type="generator")
+_tl_a = _TlAudioItem("RenamedAudio", "ta-1", "audio", 1, 0, mpi=_bmpi, item_type="audio")
+
+class _TlStub:
+    def __init__(self):
+        self.uid_calls = []
+    def GetName(self): return "MainTL"
+    def GetUniqueId(self): return "tl-main"
+    def GetTrackCount(self, kind): return 1
+    def GetIsTrackEnabled(self, kind, idx): return True
+    def GetIsTrackLocked(self, kind, idx): return False
+    def GetTrackName(self, kind, idx): return ""
+    def GetItemListInTrack(self, kind, idx):
+        return [_tl_v, _tl_g] if kind == "video" else [_tl_a]
+    def GetItemsByUniqueIds(self, uids):
+        self.uid_calls.append(list(uids))
+        by_id = {"tv-1": _tl_v, "tg-1": _tl_g, "ta-1": _tl_a}
+        return [by_id.get(u) for u in uids]
+
+class _ProjStub:
+    def __init__(self, tl): self._tl = tl
+    def GetTimelineFromUniqueId(self, uid): return self._tl if uid == "tl-main" else None
+
+_tl_stub = _TlStub()
+_items_meta = br.get_timeline_items(_tl_stub, with_attrs=False, include_audio=True, with_meta_tokens=True)
+check("{bin} token populated via GetParentFolder on Timeline tab",
+      _items_meta[0]["tokens"].get("{bin}"), "HeroPlates")
+check("generator item with MediaPoolItem has has_media=False",
+      next(i for i in _items_meta if i["uid"] == "uid:tg-1")["has_media"], False)
+
+_undo_rec = br.UndoRecord(
+    description="undo audio",
+    mappings=[("uid:ta-1", "OrigAudio", "RenamedAudio")],
+    kind=br.TAB_TIMELINE, timeline_uid="tl-main", timeline_name="MainTL",
+)
+_rev_cnt = br.execute_undo(_undo_rec, _ProjStub(_tl_stub))
+check("execute_undo reverts audio timeline clip via GetItemsByUniqueIds",
+      (_rev_cnt, _tl_a.GetName(), _tl_stub.uid_calls),
+      (1, "OrigAudio", [["ta-1"]]))
+
+_cf_dict = {k: vals for k, _lbl, vals in br.CLIP_TYPE_FILTERS}
+check("CLIP_TYPE_FILTERS includes 'Compound' and 'Fusion'",
+      ("Compound" in _cf_dict["FilterCompound"], "Fusion" in _cf_dict["FilterFusion"]),
+      (True, True))
+
 print(f"\n{passes} passed, {len(fails)} failed")
 sys.exit(1 if fails else 0)

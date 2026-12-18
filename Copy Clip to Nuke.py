@@ -20,7 +20,7 @@
 #
 """
 Copy Clip to Nuke
-Version: 1.4
+Version: 1.5
 
 Copies the selected DaVinci Resolve timeline clip's file path, editorial data,
 and metadata into a Nuke-ready format on the clipboard.
@@ -442,6 +442,14 @@ def pick_export_items(timeline, multi: bool = False) -> list[ItemPick]:
     if selected:
         candidates = []
         for item in selected:
+            type_getter = getattr(item, "GetType", None)
+            if callable(type_getter):
+                try:
+                    item_type = str(type_getter() or "").lower()
+                except Exception:
+                    item_type = ""
+                if item_type and item_type != "video":
+                    continue
             track_index = _video_track_index(item)
             if track_index is None:
                 continue
