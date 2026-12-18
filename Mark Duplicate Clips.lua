@@ -19,7 +19,7 @@
 --
 --[[
 Timeline Duplicate Clip Marker - DaVinci Resolve Script
-Version: 1.3
+Version: 1.4
 
 This script scans the current timeline for duplicate clips (including image sequences)
 and marks them with colored markers to easily identify them.
@@ -28,7 +28,7 @@ Markers are placed at 25% of the clip's source range on the timeline and tagged
 so re-running cleanly replaces previous duplicate markers.
 ]]
 
-local SCRIPT_VERSION = "1.3"
+local SCRIPT_VERSION = "1.4"
 local MARKER_CUSTOM_DATA = "RCT_DUP"
 local PREFS_KEY = "ResolveConformTools.MarkDuplicateClips"
 
@@ -89,9 +89,55 @@ local function getGroupKey(clipInfo, matchByPath)
     return "ref:" .. tostring(mpi)
 end
 
-local function getAllClips(tl, skipDisabled)
+local function hasTimelineSelectionAPI(tl)
+    if tl == nil then return false end
+    local ok, hasFn = pcall(function() return tl.GetSelectedClips ~= nil end)
+    return ok and hasFn
+end
+
+local function isTransitionItem(clip)
+    local itemType = nil
+    pcall(function()
+        if clip.GetType ~= nil then itemType = clip:GetType() end
+    end)
+    return type(itemType) == "string" and itemType:lower() == "transition"
+end
+
+local function getSelectedVideoItemSet(tl)
+    local sel = nil
+    pcall(function()
+        if tl.GetSelectedClips ~= nil then sel = tl:GetSelectedClips() end
+    end)
+    if type(sel) ~= "table" then return {}, 0 end
+    local set = {}
+    local count = 0
+    for _, item in pairs(sel) do
+        if item ~= nil and not isTransitionItem(item) then
+            local uid = nil
+            pcall(function() uid = item:GetUniqueId() end)
+            if uid and uid ~= "" then
+                set["uid:" .. tostring(uid)] = true
+            else
+                set["ref:" .. tostring(item)] = true
+            end
+            count = count + 1
+        end
+    end
+    return set, count
+end
+
+local function getAllClips(tl, skipDisabled, selectedOnly)
     local clipList = {}
     if not tl then return clipList end
+    local selSet = nil
+    if selectedOnly then
+        local selCount = 0
+        selSet, selCount = getSelectedVideoItemSet(tl)
+        if selCount == 0 then
+            print("WARNING: 'Selected clips only' is enabled, but no timeline clips are selected. Aborting safely.")
+            return clipList
+        end
+    end
     local tracksCount = tl:GetTrackCount("video") or 0
     print("Scanning " .. tracksCount .. " video track(s)...")
 
@@ -102,18 +148,27 @@ local function getAllClips(tl, skipDisabled)
             local clipsInTrack = tl:GetItemListInTrack("video", trackIndex)
             if type(clipsInTrack) == "table" then
                 for _, clip in ipairs(clipsInTrack) do
-                    if not (skipDisabled and not isClipEnabled(clip)) then
-                        local mediaPoolItem = clip:GetMediaPoolItem()
-                        if mediaPoolItem then
-                            local sourceName = mediaPoolItem:GetName() or clip:GetName() or "Unnamed"
-                            table.insert(clipList, {
-                                clip = clip,
-                                mediaPoolItem = mediaPoolItem,
-                                startFrame = clip:GetStart() or 0,
-                                name = clip:GetName() or sourceName,
-                                sourceName = sourceName,
-                                trackIndex = trackIndex,
-                            })
+                    if not isTransitionItem(clip) then
+                        local inScope = true
+                        if selSet ~= nil then
+                            local uid = nil
+                            pcall(function() uid = clip:GetUniqueId() end)
+                            local key = (uid and uid ~= "") and ("uid:" .. tostring(uid)) or ("ref:" .. tostring(clip))
+                            inScope = selSet[key] == true
+                        end
+                        if inScope and not (skipDisabled and not isClipEnabled(clip)) then
+                            local mediaPoolItem = clip:GetMediaPoolItem()
+                            if mediaPoolItem then
+                                local sourceName = mediaPoolItem:GetName() or clip:GetName() or "Unnamed"
+                                table.insert(clipList, {
+                                    clip = clip,
+                                    mediaPoolItem = mediaPoolItem,
+                                    startFrame = clip:GetStart() or 0,
+                                    name = clip:GetName() or sourceName,
+                                    sourceName = sourceName,
+                                    trackIndex = trackIndex,
+                                })
+                            end
                         end
                     end
                 end
@@ -149,18 +204,20 @@ local function clearDuplicateMarkers(tl)
         local clips = tl:GetItemListInTrack("video", trackIndex)
         if type(clips) == "table" then
             for _, clip in ipairs(clips) do
-                local markers = clip:GetMarkers()
-                if type(markers) == "table" then
-                    local clipHadDelete = false
-                    for frameId, info in pairs(markers) do
-                        if isDuplicateMarker(info) then
-                            if clip:DeleteMarkerAtFrame(frameId) then
-                                clipHadDelete = true
+                if not isTransitionItem(clip) then
+                    local markers = clip:GetMarkers()
+                    if type(markers) == "table" then
+                        local clipHadDelete = false
+                        for frameId, info in pairs(markers) do
+                            if isDuplicateMarker(info) then
+                                if clip:DeleteMarkerAtFrame(frameId) then
+                                    clipHadDelete = true
+                                end
                             end
                         end
-                    end
-                    if clipHadDelete then
-                        cleared = cleared + 1
+                        if clipHadDelete then
+                            cleared = cleared + 1
+                        end
                     end
                 end
             end
@@ -214,7 +271,7 @@ local function pickFreeMarkerFrame(clip, lo, hi, ideal)
 end
 
 local function loadPrefs(fusion)
-    local cfg = { skipDisabled = true, matchByPath = false, clearPrevious = true }
+    local cfg = { skipDisabled = true, matchByPath = false, clearPrevious = true, selectedOnly = false }
     if not fusion then return cfg end
     pcall(function()
         local sd = fusion:GetData(PREFS_KEY .. ".skipDisabled")
@@ -223,6 +280,8 @@ local function loadPrefs(fusion)
         if mp ~= nil then cfg.matchByPath = (mp == true) end
         local cp = fusion:GetData(PREFS_KEY .. ".clearPrevious")
         if cp ~= nil then cfg.clearPrevious = (cp == true) end
+        local so = fusion:GetData(PREFS_KEY .. ".selectedOnly")
+        if so ~= nil then cfg.selectedOnly = (so == true) end
     end)
     return cfg
 end
@@ -233,6 +292,7 @@ local function savePrefs(fusion, cfg)
         fusion:SetData(PREFS_KEY .. ".skipDisabled", cfg.skipDisabled)
         fusion:SetData(PREFS_KEY .. ".matchByPath", cfg.matchByPath)
         fusion:SetData(PREFS_KEY .. ".clearPrevious", cfg.clearPrevious)
+        fusion:SetData(PREFS_KEY .. ".selectedOnly", cfg.selectedOnly)
     end)
 end
 
@@ -246,13 +306,20 @@ local function showConfigDialog(fusion, project, initialTl)
     local cfg = loadPrefs(fusion)
     local result = nil
 
+    local canSelect = hasTimelineSelectionAPI(initialTl)
     local win = disp:AddWindow({
         WindowTitle = "Mark Duplicate Clips (v" .. SCRIPT_VERSION .. ")",
         ID = "DupWin",
-        Geometry = { 100, 100, 440, 220 },
+        Geometry = { 100, 100, 440, 250 },
         Spacing = 10,
         ui:VGroup{
             ID = "root",
+            ui:CheckBox{
+                ID = "SelectedOnly",
+                Text = "Selected clips only" .. (canSelect and "" or " (requires Resolve 21.0.4+)"),
+                Checked = canSelect and cfg.selectedOnly or false,
+                Enabled = canSelect,
+            },
             ui:CheckBox{
                 ID = "SkipDisabled",
                 Text = "Skip disabled tracks and clips",
@@ -282,6 +349,7 @@ local function showConfigDialog(fusion, project, initialTl)
     function win.On.DupWin.Close(ev) result = nil; disp:ExitLoop() end
     function win.On.CancelButton.Clicked(ev) result = nil; disp:ExitLoop() end
     function win.On.RunButton.Clicked(ev)
+        cfg.selectedOnly = canSelect and itm.SelectedOnly.Checked or false
         cfg.skipDisabled = itm.SkipDisabled.Checked
         cfg.matchByPath = itm.MatchByPath.Checked
         cfg.clearPrevious = itm.ClearPrevious.Checked
@@ -344,7 +412,7 @@ local function findAndMarkDuplicates()
         end
     end
 
-    local clips = getAllClips(timeline, cfg.skipDisabled)
+    local clips = getAllClips(timeline, cfg.skipDisabled, cfg.selectedOnly and hasTimelineSelectionAPI(timeline))
     if #clips < 2 then
         print("Not enough clips found in the timeline to search for duplicates.")
         return

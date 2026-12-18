@@ -383,6 +383,56 @@ v2_gen.GetType = lambda: "generator"
 case("ignores transition and generator on V2 in favor of V1 video clip",
      Timeline([v2_trans, v2_gen, v1_clip]), v1_clip, want_count=1)
 
+print("\n--- Phase 2 & 3: GetProperties metadata, CompoundClip diagnostic, batch GetClipProperty ---")
+class _PropItem:
+    def GetProperties(self):
+        return {"ZoomX": 1.25, "ZoomY": 1.25, "Pan": 42.0, "Tilt": 0.0, "FlipX": True, "Opacity": 100.0}
+_em = full_ns["_extract_editorial_metadata"](_PropItem())
+_ok_em = (_em.get("resolve/zoomX") == "1.25" and _em.get("resolve/pan") == "42"
+          and _em.get("resolve/flipX") == "true" and "resolve/tilt" not in _em
+          and "resolve/opacity" not in _em)
+print(f"  [{'ok  ' if _ok_em else 'FAIL'}] _extract_editorial_metadata extracts non-default transforms + FlipX")
+if not _ok_em:
+    fails.append("editorial metadata")
+
+_cd = full_ns["ClipData"](
+    file_path="/p/A.mov", nuke_path="/p/A.mov", reel_name="R01",
+    width=1920, height=1080, fps=25.0, first_frame=1, last_frame=100,
+    start_frame=1, end_frame=50, start_tc=0, end_tc=50,
+    editorial_metadata=_em,
+)
+_st = full_ns["NukeSettings"]()
+_py_out = full_ns["generate_nuke_python"](_cd, _st)
+_tcl_out = full_ns["generate_nuke_tcl"](_cd, _st)
+_ok_meta_out = ("resolve/zoomX" in _py_out and "resolve/flipX" in _tcl_out)
+print(f"  [{'ok  ' if _ok_meta_out else 'FAIL'}] Python & TCL ModifyMetaData include editorial transform keys")
+if not _ok_meta_out:
+    fails.append("editorial metadata in Python/TCL")
+
+class _CCItem:
+    def GetName(self): return "MyComp"
+    def GetCompoundClip(self):
+        class _CC:
+            def GetName(self): return "MyComp"
+        return _CC()
+    def GetMediaPoolItem(self): return None
+_ok_cc = (full_ns["get_selected_clip_data"](Timeline([]), _CCItem()) is None)
+print(f"  [{'ok  ' if _ok_cc else 'FAIL'}] get_selected_clip_data rejects Compound Clip cleanly")
+if not _ok_cc:
+    fails.append("compound clip diagnostic")
+
+class _BatchMPI:
+    def __init__(self): self.calls = []
+    def GetClipProperty(self, key=None, opts=None):
+        self.calls.append((key, opts))
+        return {"File Path": "/p/a.mov", "Resolution": "1920x1080"}
+_bmpi = _BatchMPI()
+_bprops = full_ns["_read_clip_properties_batch"](_bmpi)
+_ok_batch = (_bprops.get("Resolution") == "1920x1080" and _bmpi.calls == [(None, {"skipEmpty": True})])
+print(f"  [{'ok  ' if _ok_batch else 'FAIL'}] _read_clip_properties_batch sends skipEmpty=True once")
+if not _ok_batch:
+    fails.append("batch clip properties")
+
 print("\n" + ("RESULT: PASS" if not fails
               else f"RESULT: FAIL ({len(fails)}): {fails}"))
 sys.exit(0 if not fails else 1)

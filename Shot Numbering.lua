@@ -20,7 +20,7 @@
 --
 
 -- Unified Shot Numbering script for DaVinci Resolve timelines
--- Version: 2.1
+-- Version: 2.2
 -- Supports three numbering targets:
 --   1. Timeline Clip Name (TimelineItem:SetName, DaVinci Resolve 20.2+)
 --      Each timeline instance is renamed independently without modifying the Media Pool.
@@ -37,7 +37,7 @@
 -- is chosen and nothing (or no video clip) is selected, the script aborts safely
 -- without modifying any clips, metadata, or markers.
 
-local SCRIPT_VERSION = "2.1"
+local SCRIPT_VERSION = "2.2"
 local PREFS_KEY = "ResolveConformTools.ShotNumbering"
 local LEGACY_CLIPNAME_PREFS_KEY = "ResolveConformTools.ShotNumberingClipName"
 
@@ -279,7 +279,7 @@ end
 
 
 -- Function to get all timeline items ordered by their position
-function GetOrderedTimelineItems(tl, skipDisabled)
+function GetOrderedTimelineItems(tl, skipDisabled, transitionsOut)
     tl = tl or GetActiveTimeline()
     skipDisabled = (skipDisabled == true)
     local trackTypes = {"video"}
@@ -290,10 +290,24 @@ function GetOrderedTimelineItems(tl, skipDisabled)
             if not (skipDisabled and not isTrackEnabled(tl, trackType, trackIndex)) then
                 local trackItems = tl:GetItemListInTrack(trackType, trackIndex)
                 if trackItems then
+                    if transitionsOut and not transitionsOut[trackIndex] then
+                        transitionsOut[trackIndex] = {}
+                    end
                     for _, item in ipairs(trackItems) do
                         local itemType = nil
                         pcall(function() itemType = item:GetType() end)
-                        if itemType ~= "transition" and itemType ~= "generator" then
+                        if itemType == "transition" then
+                            if transitionsOut then
+                                local s, e = nil, nil
+                                pcall(function()
+                                    s = item:GetStart()
+                                    e = item:GetEnd()
+                                end)
+                                if type(s) == "number" and type(e) == "number" then
+                                    table.insert(transitionsOut[trackIndex], { startFrame = s, endFrame = e })
+                                end
+                            end
+                        elseif itemType ~= "generator" then
                             if not (skipDisabled and not isClipEnabled(item)) then
                                 table.insert(allItems, {
                                     item = item,
@@ -670,11 +684,23 @@ end
 
 
 local function hasSetNameAPI(tl)
-    local items = GetOrderedTimelineItems(tl, false)
-    if #items == 0 then return true end
-    local present = false
-    pcall(function() present = (items[1].item.SetName ~= nil) end)
-    return present
+    if not tl then return true end
+    local trackCount = 0
+    pcall(function() trackCount = tl:GetTrackCount("video") or 0 end)
+    for trackIndex = 1, trackCount do
+        local trackItems = nil
+        pcall(function() trackItems = tl:GetItemListInTrack("video", trackIndex) end)
+        if type(trackItems) == "table" and #trackItems > 0 then
+            for _, item in ipairs(trackItems) do
+                if item ~= nil then
+                    local present = false
+                    pcall(function() present = (item.SetName ~= nil) end)
+                    return present
+                end
+            end
+        end
+    end
+    return true
 end
 
 
@@ -898,11 +924,18 @@ function FindOrCreateSubFolder(mp, baseFolder, name)
 end
 
 
+local function getClipPropertiesSkipEmpty(mpi)
+    local props = nil
+    local ok = pcall(function() props = mpi:GetClipProperty(nil, { skipEmpty = true }) end)
+    if ok and type(props) == "table" then return props end
+    pcall(function() props = mpi:GetClipProperty() end)
+    return props
+end
+
 function BuildSourceSnapshot(srcMpi)
     if srcMpi == nil then return nil end
 
-    local props = nil
-    pcall(function() props = srcMpi:GetClipProperty() end)
+    local props = getClipPropertiesSkipEmpty(srcMpi)
     if type(props) ~= "table" then
         props = {}
         pcall(function() props["File Path"] = srcMpi:GetClipProperty("File Path") end)
@@ -973,6 +1006,19 @@ function CanDuplicateItem(timelineItem, mediaPoolItem, itemData, trackTransition
     pcall(function() nestedTl = mediaPoolItem:GetTimeline() end)
     if nestedTl ~= nil then
         return false, "nested timeline clips cannot be duplicated"
+    end
+
+    local nestedCc = nil
+    pcall(function()
+        if timelineItem.GetCompoundClip ~= nil then nestedCc = timelineItem:GetCompoundClip() end
+    end)
+    if nestedCc == nil then
+        pcall(function()
+            if mediaPoolItem.GetCompoundClip ~= nil then nestedCc = mediaPoolItem:GetCompoundClip() end
+        end)
+    end
+    if nestedCc ~= nil then
+        return false, "compound clips cannot be duplicated"
     end
 
     local hasTakeApi = false
@@ -1065,9 +1111,8 @@ function CloneMediaPoolItemAttributes(srcMpi, dstMpi, opts, srcSnapshot)
         end
     end
 
-    -- Read destination clip properties once (0-arg) and only write diffs.
-    local dstProps = nil
-    pcall(function() dstProps = dstMpi:GetClipProperty() end)
+    -- Read destination clip properties once (skipEmpty when supported) and only write diffs.
+    local dstProps = getClipPropertiesSkipEmpty(dstMpi)
     local hasDstPropsTable = (type(dstProps) == "table")
 
     for _, propName in ipairs(CLONE_CLIP_PROPERTIES) do
@@ -2406,12 +2451,17 @@ function Main()
     local tl = GetActiveTimeline()
     print(string.format("  Timeline: %s", tl:GetName()))
 
-    local items = GetOrderedTimelineItems(tl, skipDisabled)
+    local collectedTransitions = duplicateMediaPool and {} or nil
+    local items = GetOrderedTimelineItems(tl, skipDisabled, collectedTransitions)
     if #items == 0 then print("\nNo video clips found on the timeline."); return false end
 
-    if targetMode == MODE_TIMELINE_NAME and not hasSetNameAPI(tl) then
-        print("\nError: TimelineItem:SetName() is not available on this Resolve build (requires 20.2+).")
-        return false
+    if targetMode == MODE_TIMELINE_NAME then
+        local present = false
+        pcall(function() present = (items[1].item.SetName ~= nil) end)
+        if not present then
+            print("\nError: TimelineItem:SetName() is not available on this Resolve build (requires 20.2+).")
+            return false
+        end
     end
 
     local orderedItems, selectedOnly, scopeLabel, aborted =
@@ -2459,6 +2509,7 @@ function Main()
                 items = dupItems
                 orderedItems = dupItems
                 selectedOnly = dupSel
+                collectedTransitions = nil
                 print(string.format("  Duplicated Timeline: '%s' -> '%s' (active)",
                     tostring(origTlName or "Timeline"), tostring(newTlName or "Copy")))
             end
@@ -2578,7 +2629,7 @@ function Main()
                 end
             end
 
-            local trackTransitions = duplicateMediaPool and GetTrackTransitions(tl) or nil
+            local trackTransitions = duplicateMediaPool and (collectedTransitions or GetTrackTransitions(tl)) or nil
             local folderCache = duplicateMediaPool and {} or nil
             local sourceSnapshots = duplicateMediaPool and {} or nil
             local dupJobs = {}

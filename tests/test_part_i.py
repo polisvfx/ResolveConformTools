@@ -48,6 +48,7 @@ SCRIPT = os.path.join(REPO, "DCTL Report.py")
 WANTED_CLASSES = ["Reference", "ScanResult"]
 WANTED_CONST_CALLS = {"DCTL_RE", "LUT_RE", "DCTL_INCLUDE_RE"}
 WANTED = [
+    "load_live_effects_info", "validate_dctl_file",
     "_is_abs_any", "_has_filename_stem", "_strip_protobuf_prefix",
     "_scan_decompressed", "scan_plugin_ids", "_cache_version_key",
     "_parse_bundle_et", "parse_ofx_plugin_cache", "parse_ofx_binary_paths",
@@ -497,6 +498,34 @@ try:
           any("ExactTimeline" in r.timelines for r in _r_uuid), True)
 finally:
     shutil.rmtree(_tmp_drp, ignore_errors=True)
+
+# Phase 2: ValidateDCTL + GetEffectsList + IsStudio
+print("\nPhase 2: ValidateDCTL & live effects verification")
+_tmp_dctl = tempfile.mkdtemp(prefix="rct_val_dctl_")
+try:
+    _ok_f = os.path.join(_tmp_dctl, "good.dctl")
+    _bad_f = os.path.join(_tmp_dctl, "bad.dctl")
+    _inc_f = os.path.join(_tmp_dctl, "inc.dctl")
+    with open(_ok_f, "w", encoding="utf-8") as f: f.write("__DEVICE__ float3 transform(int p_Width,int p_Height,int p_X,int p_Y,float p_R,float p_G,float p_B){return make_float3(p_R,p_G,p_B);}")
+    with open(_bad_f, "w", encoding="utf-8") as f: f.write("INVALID")
+    with open(_inc_f, "w", encoding="utf-8") as f: f.write('#include "helper.h"\n')
+    class _ValResolve:
+        def ValidateDCTL(self, src): return "syntax error" if "INVALID" in src else None
+        def IsStudio(self): return False
+        def GetEffectsList(self, mt="video"):
+            return [{"category": "ofx", "id": "com.vendor.livefx", "name": "LiveFX"}] if mt == "video" else []
+    _vr = _ValResolve()
+    check("validate_dctl_file returns empty on valid DCTL", ns["validate_dctl_file"](_vr, _ok_f), "")
+    check("validate_dctl_file surfaces compile error", "syntax error" in ns["validate_dctl_file"](_vr, _bad_f), True)
+    check("validate_dctl_file skips local #include", "#include" in ns["validate_dctl_file"](_vr, _inc_f), True)
+    _live, _st = ns["load_live_effects_info"](_vr)
+    check("load_live_effects_info returns lower ids and is_studio", (_live, _st), ({"com.vendor.livefx"}, False))
+    check("classify_plugin verifies live OFX even with cache=None",
+          classify_plugin("com.vendor.livefx", None, nothing, live_effects=_live, is_studio=_st)["status"], "found")
+    check("classify_plugin flags unavailable built-in on Free edition",
+          classify_plugin("com.blackmagicdesign.resolvefx.filmgrain", None, nothing, live_effects=_live, is_studio=_st)["status"], "missing")
+finally:
+    shutil.rmtree(_tmp_dctl, ignore_errors=True)
 
 # ---------------------------------------------------------------------------
 

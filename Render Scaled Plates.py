@@ -20,7 +20,7 @@
 """
 Render Scaled Plates.py
 ───────────────────────
-Version: 1.2
+Version: 1.3
 
 Queues every active plate of the current timeline for rendering at a reduced
 resolution, in Individual Clips mode (or builds the render timelines without
@@ -49,7 +49,7 @@ import sys
 from datetime import datetime, timezone
 
 TOOL_NAME = "Render Scaled Plates"
-TOOL_VERSION = "1.2"
+TOOL_VERSION = "1.3"
 
 MANIFEST_KEY = "RCT_RenderScaledPlates"
 MANIFEST_MARKER_NAME = "Render Scaled Plates"
@@ -611,9 +611,29 @@ def _transition_handles_for_track(items):
     return out
 
 
+def _read_tl_settings(timeline) -> dict:
+    """Read timeline settings via GetSettings() (Resolve 21+), fallback to GetSetting()."""
+    if timeline is None:
+        return {}
+    fn = getattr(timeline, "GetSettings", None)
+    if callable(fn):
+        try:
+            res = fn()
+            if isinstance(res, dict) and res:
+                return res
+        except Exception:
+            pass
+    out = {}
+    for key in ("timelineFrameRate", "timelineDropFrameTimecode"):
+        val = _call(timeline, "GetSetting", key)
+        if val not in (None, ""):
+            out[key] = val
+    return out
+
+
 def _collect_raw_clips(timeline, *, scope="selection",
                        track_filter=None, clip_color="", flag_color="",
-                       include_transitions=False):
+                       include_transitions=False, expand_compounds=True):
     """Query Resolve once for usable clips in scope (cached by the UI)."""
     if scope not in SCOPES:
         raise ValueError(f"unknown scope {scope!r}")
@@ -639,6 +659,163 @@ def _collect_raw_clips(timeline, *, scope="selection",
 
     records, skipped = [], []
     enabled_total = 0
+
+    def _collect_item(item, idx, items, tr_handles, track_index, track_on,
+                      in_selection, visited_cc, outer_window=None):
+        nonlocal enabled_total
+        if item is None:
+            return
+        item_type = str(_call(item, "GetType", default="") or "").lower()
+        if item_type == "transition":
+            return
+        if item_type == "generator":
+            if in_selection:
+                skipped.append((_call(item, "GetName", default="?") or "?", "generator or title"))
+            return
+
+        uid = item_uid(item)
+        item_enabled = (track_on is not False and _call(item, "GetClipEnabled", default=True) is not False)
+        if outer_window is None:
+            if not use_sel and not item_enabled:
+                return
+            if not use_sel and in_out is not None and not overlaps_range(
+                    _call(item, "GetStart"), _call(item, "GetEnd"), in_out):
+                return
+            if clip_color and (_call(item, "GetClipColor", default="") or "").lower() != clip_color.lower():
+                return
+            if flag_color:
+                flags = _call(item, "GetFlagList", default=[]) or []
+                if not any(str(f).lower() == flag_color.lower() for f in flags):
+                    return
+        elif not item_enabled:
+            return
+
+        name = _call(item, "GetName", default="?") or "?"
+
+        # Expand Compound Clips (default ON, cycle-guarded)
+        if expand_compounds:
+            cc = _call(item, "GetCompoundClip")
+            if cc is not None:
+                cc_uid = item_uid(cc)
+                if not (cc_uid and cc_uid in visited_cc):
+                    if cc_uid:
+                        visited_cc = visited_cc | {cc_uid}
+                    cc_start_frame = int(_call(cc, "GetStartFrame", default=0) or 0)
+                    raw_cs = _call(item, "GetSourceStartFrame")
+                    raw_ce = _call(item, "GetSourceEndFrame")
+                    if raw_cs is not None and raw_ce is not None:
+                        win_lo = cc_start_frame + min(int(raw_cs), int(raw_ce))
+                        win_hi = cc_start_frame + max(int(raw_cs), int(raw_ce))
+                        if outer_window is not None:
+                            win_lo = max(win_lo, outer_window[0])
+                            win_hi = min(win_hi, outer_window[1])
+                        cc_tracks = int(_call(cc, "GetTrackCount", "video", default=0) or 0)
+                        for ct in range(1, cc_tracks + 1):
+                            ct_on = _call(cc, "GetIsTrackEnabled", "video", ct, default=True)
+                            if ct_on is False:
+                                continue
+                            ct_items = _call(cc, "GetItemListInTrack", "video", ct, default=[]) or []
+                            ct_tr = _transition_handles_for_track(ct_items) if include_transitions else {}
+                            for cidx, citem in enumerate(ct_items):
+                                _collect_item(
+                                    citem, cidx, ct_items, ct_tr, track_index, True,
+                                    in_selection, visited_cc, outer_window=(win_lo, win_hi),
+                                )
+                        return
+
+        mpi = _call(item, "GetMediaPoolItem")
+        if mpi is None:
+            if in_selection:
+                skipped.append((name, "no media (generator or title)"))
+            return
+        src_res = parse_resolution(_call(mpi, "GetClipProperty", "Resolution"))
+        if src_res is None:
+            if in_selection:
+                skipped.append((name, "no readable resolution (compound or Fusion clip?)"))
+            return
+        raw_start = _call(item, "GetSourceStartFrame")
+        raw_end = _call(item, "GetSourceEndFrame")
+        if raw_start is None or raw_end is None:
+            if in_selection:
+                skipped.append((name, "no source range"))
+            return
+
+        if outer_window is not None:
+            it_rec_s = int(_call(item, "GetStart", default=0) or 0)
+            it_rec_e = int(_call(item, "GetEnd", default=it_rec_s) or it_rec_s)
+            if it_rec_e <= outer_window[0] or it_rec_s >= outer_window[1]:
+                return
+            clip_s = max(it_rec_s, outer_window[0]) - it_rec_s
+            clip_e = it_rec_e - min(it_rec_e, outer_window[1])
+            if int(raw_start) <= int(raw_end):
+                raw_start = int(raw_start) + clip_s
+                raw_end = int(raw_end) - clip_e
+            else:
+                raw_start = int(raw_start) - clip_s
+                raw_end = int(raw_end) + clip_e
+
+        if item_enabled and outer_window is None:
+            enabled_total += 1
+        if use_sel and not in_selection:
+            return
+
+        speed_pct = _item_speed_pct(item)
+        duration = _call(item, "GetDuration")
+        start, end = normalise_source_range(
+            int(raw_start), int(raw_end), duration, speed_pct=speed_pct)
+        is_reversed = int(raw_start) > int(raw_end)
+        is_retimed = (speed_pct is not None and abs(speed_pct - 100.0) > 0.05) or is_reversed
+        is_still = (str(_call(mpi, "GetClipProperty", "Type") or "").lower() == "still")
+
+        try:
+            m_start_raw = _call(mpi, "GetClipProperty", "Start")
+            media_start = int(m_start_raw) if m_start_raw not in (None, "") else 0
+        except (TypeError, ValueError):
+            media_start = 0
+        try:
+            frames_raw = _call(mpi, "GetClipProperty", "Frames")
+            frames_cnt = int(frames_raw) if frames_raw not in (None, "") else 0
+            media_end = (media_start + frames_cnt - 1) if frames_cnt > 0 else None
+        except (TypeError, ValueError):
+            media_end = None
+        try:
+            clip_fps = float(_call(mpi, "GetClipProperty", "FPS") or 0) or None
+        except (TypeError, ValueError):
+            clip_fps = None
+
+        head_tr, tail_tr = tr_handles.get(idx, (0, 0))
+        if head_tr or tail_tr:
+            sp_abs = abs(speed_pct) / 100.0 if (speed_pct and speed_pct != 0) else 1.0
+            if is_reversed:
+                head_tr, tail_tr = tail_tr, head_tr
+            start -= int(math.ceil(head_tr * sp_abs))
+            end += int(math.ceil(tail_tr * sp_abs))
+
+        file_path = _call(mpi, "GetClipProperty", "File Path") or ""
+        media_id = _call(mpi, "GetMediaId") or _call(mpi, "GetUniqueId") or name
+        par_raw = _call(mpi, "GetClipProperty", "PAR") or ""
+        media_name = _call(mpi, "GetName", default=name) or name
+        records.append({
+            "key": media_id,
+            "name": media_name,
+            "timeline_name": name,
+            "file_path": file_path,
+            "mpi": mpi,
+            "item": item,
+            "start": start,
+            "end": end,
+            "media_start": media_start,
+            "media_end": media_end,
+            "order": (int(_call(item, "GetStart", default=0) or 0), track_index),
+            "src_res": src_res,
+            "par": par_raw,
+            "par_float": parse_par(par_raw),
+            "fps": clip_fps,
+            "is_retimed": is_retimed,
+            "retime_speed": speed_pct,
+            "is_still": is_still,
+        })
+
     track_count = _call(timeline, "GetTrackCount", "video", default=0) or 0
     for track_index in range(1, int(track_count) + 1):
         if track_filter and track_index not in track_filter:
@@ -650,104 +827,10 @@ def _collect_raw_clips(timeline, *, scope="selection",
         for idx, item in enumerate(items):
             if item is None:
                 continue
-            item_type = str(_call(item, "GetType", default="") or "").lower()
-            if item_type == "transition":
-                continue
-
             uid = item_uid(item)
             in_selection = (uid in selected_uids) if use_sel else True
-            item_enabled = (track_on is not False and _call(item, "GetClipEnabled", default=True) is not False)
-            if not use_sel and not item_enabled:
-                continue
-            if not use_sel and in_out is not None and not overlaps_range(
-                    _call(item, "GetStart"), _call(item, "GetEnd"), in_out):
-                continue
-            if clip_color and (_call(item, "GetClipColor", default="") or "").lower() != clip_color.lower():
-                continue
-            if flag_color:
-                flags = _call(item, "GetFlagList", default=[]) or []
-                if not any(str(f).lower() == flag_color.lower() for f in flags):
-                    continue
-
-            name = _call(item, "GetName", default="?") or "?"
-            mpi = _call(item, "GetMediaPoolItem")
-            if mpi is None:
-                if in_selection:
-                    skipped.append((name, "no media (generator or title)"))
-                continue
-            src_res = parse_resolution(_call(mpi, "GetClipProperty", "Resolution"))
-            if src_res is None:
-                if in_selection:
-                    skipped.append((name, "no readable resolution (compound or Fusion clip?)"))
-                continue
-            raw_start = _call(item, "GetSourceStartFrame")
-            raw_end = _call(item, "GetSourceEndFrame")
-            if raw_start is None or raw_end is None:
-                if in_selection:
-                    skipped.append((name, "no source range"))
-                continue
-
-            if item_enabled:
-                enabled_total += 1
-            if use_sel and not in_selection:
-                continue
-
-            speed_pct = _item_speed_pct(item)
-            duration = _call(item, "GetDuration")
-            start, end = normalise_source_range(
-                int(raw_start), int(raw_end), duration, speed_pct=speed_pct)
-            is_reversed = int(raw_start) > int(raw_end)
-            is_retimed = (speed_pct is not None and abs(speed_pct - 100.0) > 0.05) or is_reversed
-            is_still = (str(_call(mpi, "GetClipProperty", "Type") or "").lower() == "still")
-
-            try:
-                m_start_raw = _call(mpi, "GetClipProperty", "Start")
-                media_start = int(m_start_raw) if m_start_raw not in (None, "") else 0
-            except (TypeError, ValueError):
-                media_start = 0
-            try:
-                frames_raw = _call(mpi, "GetClipProperty", "Frames")
-                frames_cnt = int(frames_raw) if frames_raw not in (None, "") else 0
-                media_end = (media_start + frames_cnt - 1) if frames_cnt > 0 else None
-            except (TypeError, ValueError):
-                media_end = None
-            try:
-                clip_fps = float(_call(mpi, "GetClipProperty", "FPS") or 0) or None
-            except (TypeError, ValueError):
-                clip_fps = None
-
-            head_tr, tail_tr = tr_handles.get(idx, (0, 0))
-            if head_tr or tail_tr:
-                sp_abs = abs(speed_pct) / 100.0 if (speed_pct and speed_pct != 0) else 1.0
-                if is_reversed:
-                    head_tr, tail_tr = tail_tr, head_tr
-                start -= int(math.ceil(head_tr * sp_abs))
-                end += int(math.ceil(tail_tr * sp_abs))
-
-            file_path = _call(mpi, "GetClipProperty", "File Path") or ""
-            media_id = _call(mpi, "GetMediaId") or _call(mpi, "GetUniqueId") or name
-            par_raw = _call(mpi, "GetClipProperty", "PAR") or ""
-            media_name = _call(mpi, "GetName", default=name) or name
-            records.append({
-                "key": media_id,
-                "name": media_name,
-                "timeline_name": name,
-                "file_path": file_path,
-                "mpi": mpi,
-                "item": item,
-                "start": start,
-                "end": end,
-                "media_start": media_start,
-                "media_end": media_end,
-                "order": (int(_call(item, "GetStart", default=0) or 0), track_index),
-                "src_res": src_res,
-                "par": par_raw,
-                "par_float": parse_par(par_raw),
-                "fps": clip_fps,
-                "is_retimed": is_retimed,
-                "retime_speed": speed_pct,
-                "is_still": is_still,
-            })
+            _collect_item(item, idx, items, tr_handles, track_index, track_on,
+                          in_selection, set())
 
     if use_sel:
         label = (f"only the {len(records)} SELECTED clip(s), of {enabled_total} "
@@ -797,16 +880,18 @@ def _apply_rule_to_records(records, *, mode, value, allow_upscale,
 
 def collect_plates(timeline, *, mode, value, allow_upscale, scope="selection",
                    handles=0, include_transitions=False, par_mode="square",
-                   track_filter=None, clip_color="", flag_color=""):
+                   track_filter=None, clip_color="", flag_color="",
+                   expand_compounds=True):
     """Read and scale plates from `timeline`."""
     records, label, skipped, _enabled_total, _use_sel = _collect_raw_clips(
         timeline, scope=scope, track_filter=track_filter,
         clip_color=clip_color, flag_color=flag_color,
         include_transitions=include_transitions,
+        expand_compounds=expand_compounds,
     )
     tl_fps = None
     try:
-        raw_fps = _call(timeline, "GetSetting", "timelineFrameRate")
+        raw_fps = _read_tl_settings(timeline).get("timelineFrameRate")
         m = re.match(r"(\d+(?:\.\d+)?)", str(raw_fps or ""))
         if m:
             tl_fps = float(m.group(1))
@@ -1035,31 +1120,41 @@ def fps_text(value):
 
 def configure_timeline(timeline, w, h, fps, *, drop_frame="0",
                        par="square", input_scaling="scaleToFit"):
-    settings = [("useCustomSettings", "1")]
+    cur_settings = _read_tl_settings(timeline)
+    settings_dict = {"useCustomSettings": "1"}
     want_fps = fps_text(fps)
-    cur_fps = fps_text(_call(timeline, "GetSetting", "timelineFrameRate"))
+    cur_fps = fps_text(cur_settings.get("timelineFrameRate"))
     if want_fps and want_fps != cur_fps:
-        settings.append(("timelineFrameRate", want_fps))
+        settings_dict["timelineFrameRate"] = want_fps
     if str(drop_frame) in ("1", "True", "true"):
-        settings.append(("timelineDropFrameTimecode", "1"))
-    settings += [
-        ("timelineResolutionWidth", str(w)),
-        ("timelineResolutionHeight", str(h)),
-        ("timelineOutputResMatchTimelineRes", "1"),
-        ("timelineOutputResolutionWidth", str(w)),
-        ("timelineOutputResolutionHeight", str(h)),
-        ("timelinePixelAspectRatio", str(par or "square")),
-        ("timelineOutputPixelAspectRatio", str(par or "square")),
-        ("timelineInputResMismatchBehavior", input_scaling or "scaleToFit"),
-    ]
+        settings_dict["timelineDropFrameTimecode"] = "1"
+    settings_dict.update({
+        "timelineResolutionWidth": str(w),
+        "timelineResolutionHeight": str(h),
+        "timelineOutputResMatchTimelineRes": "1",
+        "timelineOutputResolutionWidth": str(w),
+        "timelineOutputResolutionHeight": str(h),
+        "timelinePixelAspectRatio": str(par or "square"),
+        "timelineOutputPixelAspectRatio": str(par or "square"),
+        "timelineInputResMismatchBehavior": input_scaling or "scaleToFit",
+    })
     failed = []
-    for key, val in settings:
-        if val in (None, ""):
-            continue
-        if not _call(timeline, "SetSetting", key, val, default=False):
-            failed.append(key)
-    got = (str(_call(timeline, "GetSetting", "timelineResolutionWidth")),
-           str(_call(timeline, "GetSetting", "timelineResolutionHeight")))
+    batch_ok = False
+    set_many = getattr(timeline, "SetSettings", None)
+    if callable(set_many):
+        try:
+            batch_ok = bool(set_many(settings_dict))
+        except Exception:
+            batch_ok = False
+    if not batch_ok:
+        for key, val in settings_dict.items():
+            if val in (None, ""):
+                continue
+            if not _call(timeline, "SetSetting", key, val, default=False):
+                failed.append(key)
+    after = _read_tl_settings(timeline)
+    got = (str(after.get("timelineResolutionWidth")),
+           str(after.get("timelineResolutionHeight")))
     if got != (str(w), str(h)):
         print(f"    WARNING: timeline resolution reads back {got[0]}x{got[1]}, wanted {w}x{h}")
     if failed:
@@ -1100,8 +1195,23 @@ def build_render_timeline(project, media_pool, name, w, h, plates, *, fps,
             if tl_clip_name and tl_clip_name != plate.get("name"):
                 _call(item, "SetName", tl_clip_name)
             if copy_grades:
-                if not _call(plate["item"], "CopyGrades", [item], default=False):
-                    print(f"    NOTE: grade not copied for '{plate['name']}'")
+                ca_fn = getattr(plate["item"], "CopyAttributes", None)
+                copied = False
+                if callable(ca_fn):
+                    try:
+                        copied = bool(ca_fn([item], {
+                            "colorCorrection": True,
+                            "videoPlugins": True,
+                            "fusionEffects": True,
+                            "clipColor": True,
+                            "flags": True,
+                            "markers": True,
+                        }))
+                    except Exception:
+                        copied = False
+                if not copied:
+                    if not _call(plate["item"], "CopyGrades", [item], default=False):
+                        print(f"    NOTE: grade not copied for '{plate['name']}'")
                 cg = _call(plate["item"], "GetColorGroup")
                 if cg is not None:
                     _call(item, "AssignToColorGroup", cg)
@@ -1177,6 +1287,19 @@ def queue_timeline(project, timeline, manifest, *, preset, base_dir, subfolders,
     if _timeline_has_duplicate_names(timeline, naming):
         settings["UseUniqueFilenames"] = True
         print("    note: enabled unique filenames to prevent overwriting duplicate sources")
+    res_getter = getattr(project, "GetRenderResolutions", None)
+    fc_getter = getattr(project, "GetCurrentRenderFormatAndCodec", None)
+    if callable(res_getter) and callable(fc_getter):
+        try:
+            fc = fc_getter() or {}
+            fmt, codec = fc.get("format"), fc.get("codec")
+            allowed = res_getter(fmt, codec) if (fmt and codec) else None
+            if isinstance(allowed, list) and allowed:
+                if not any(int(r.get("Width", -1)) == int(w) and int(r.get("Height", -1)) == int(h) for r in allowed if isinstance(r, dict)):
+                    print(f"  WARNING: codec '{codec}' restricts resolutions and does not list {w}x{h}; "
+                          "Resolve may clamp the output size.")
+        except Exception:
+            pass
     if not project.SetRenderSettings(settings):
         print(f"  ERROR: Resolve refused the render settings for '{tl_name(timeline)}'")
         return None
@@ -1281,6 +1404,7 @@ def run_create(project, opts):
         scope=opts.get("scope", "selection"),
         handles=opts.get("handles", 0),
         include_transitions=opts.get("include_transitions", True),
+        expand_compounds=opts.get("expand_compounds", True),
         par_mode=opts.get("par_mode", "square"),
         track_filter=opts.get("track_filter"),
         clip_color=opts.get("clip_color", ""),
@@ -1320,8 +1444,9 @@ def run_create(project, opts):
         except Exception as exc:
             print(f"  WARNING: failed to write pull sheet: {exc}")
 
-    fps = _call(source, "GetSetting", "timelineFrameRate") or ""
-    df = _call(source, "GetSetting", "timelineDropFrameTimecode") or "0"
+    src_settings = _read_tl_settings(source)
+    fps = src_settings.get("timelineFrameRate") or ""
+    df = src_settings.get("timelineDropFrameTimecode") or "0"
     source_uid = item_uid(source)
     existing = {}
     for tl, manifest in find_render_timelines(project):
@@ -1406,6 +1531,18 @@ def run_queue(project, entries, opts):
             render_started = bool(project.StartRendering(jobs, False))
             if render_started:
                 print(f"Rendering started: {len(jobs)} job(s).")
+                status_fn = getattr(project, "GetRenderJobStatus", None)
+                if callable(status_fn):
+                    for jid in jobs:
+                        try:
+                            st = status_fn(jid) or {}
+                        except Exception:
+                            st = {}
+                        jstatus = str(st.get("JobStatus") or "")
+                        jerr = str(st.get("Error") or "")
+                        if jerr or jstatus.lower() in ("failed", "error"):
+                            print(f"  WARNING: render job {jid} status='{jstatus}'"
+                                  + (f": {jerr}" if jerr else ""))
             else:
                 print("ERROR: Resolve did not start rendering.")
     finally:
@@ -1475,6 +1612,8 @@ def build_and_show_ui(project):
                             "Value": max(0, int(prefs.get("handles", 0) or 0)), "MaximumSize": [90, 1000]}),
                 ui.CheckBox({"ID": "includeTransitions", "Text": "Include transition handles",
                              "Checked": bool(prefs.get("include_transitions", True))}),
+                ui.CheckBox({"ID": "expandCompounds", "Text": "Expand compound clips",
+                             "Checked": bool(prefs.get("expand_compounds", True))}),
                 ui.HGap(0, 1),
             ]),
             ui.HGroup({"ID": "rowPar", "Weight": 0}, [
@@ -1682,12 +1821,13 @@ def build_and_show_ui(project):
         fc = RESOLVE_FLAG_COLORS[fc_idx] if fc_idx > 0 else ""
         tf = _parse_track_filter()
         inc_tr = bool(items["includeTransitions"].Checked)
-        raw_fps = _call(src, "GetSetting", "timelineFrameRate")
+        exp_cc = bool(items["expandCompounds"].Checked)
+        raw_fps = _read_tl_settings(src).get("timelineFrameRate")
         m = re.match(r"(\d+(?:\.\d+)?)", str(raw_fps or ""))
         tl_fps = float(m.group(1)) if m else None
         records, scope_lbl, skipped, _, _ = _collect_raw_clips(
             src, scope=scope, track_filter=tf, clip_color=cc, flag_color=fc,
-            include_transitions=inc_tr,
+            include_transitions=inc_tr, expand_compounds=exp_cc,
         )
         for name, why in skipped:
             print(f"  skipped '{name}': {why}")
@@ -1867,6 +2007,7 @@ def build_and_show_ui(project):
                 "mode": mode, "value": value,
                 "handles": int(items["handles"].Value),
                 "include_transitions": bool(items["includeTransitions"].Checked),
+                "expand_compounds": bool(items["expandCompounds"].Checked),
                 "par_mode": PAR_MODES[items["parMode"].CurrentIndex],
                 "input_scaling": INPUT_SCALING_MODES[items["inputScaling"].CurrentIndex],
                 "track_filter_text": items["trackFilter"].Text.strip(),
@@ -1925,7 +2066,7 @@ def build_and_show_ui(project):
         if result["action"] == "create":
             prefs.update({k: result[k] for k in (
                 "mode", "allow_upscale", "copy_grades", "merge", "existing",
-                "scope", "handles", "include_transitions", "par_mode", "input_scaling")})
+                "scope", "handles", "include_transitions", "expand_compounds", "par_mode", "input_scaling")})
             prefs["track_filter"] = result.get("track_filter_text", "")
             values[result["mode"]] = str(result["value"])
             prefs["values"] = values

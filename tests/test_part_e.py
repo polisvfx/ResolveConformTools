@@ -53,6 +53,7 @@ WANTED = [
     "apply_trim", "transition_handle_need", "record_to_source_frames",
     "track_transitions", "is_transition_item", "plan_lift", "span_is_free",
     "_parse_fps", "write_manifest", "normalised_markers", "capture_item_state",
+    "_read_tl_fps", "_copy_item_attributes_and_extras", "resolve_timelines_by_source_record",
 ]
 
 
@@ -1166,6 +1167,37 @@ class _OfxItem(_Layer2GradeItem):
 
 _st_ofx = ns["capture_item_state"](_OfxItem(), 1)
 check("capture_item_state detects Edit-page OFX effect", _st_ofx.has_effects, True)
+
+print("\n== Phase 2 & 3: _read_tl_fps, _copy_item_attributes_and_extras, GetTimelineFromUniqueId ==")
+class _FpsSettingsHolder:
+    def GetSettings(self): return {"timelineFrameRate": "23.976"}
+check("_read_tl_fps prefers GetSettings()", ns["_read_tl_fps"](_FpsSettingsHolder()), ("23.976", 23.976))
+
+class _AttrSrc:
+    def __init__(self): self.opts = None
+    def CopyAttributes(self, tgts, opts): self.opts = opts; return True
+    def GetFades(self): return {"FadeIn": 6, "FadeOut": 0}
+    def GetColorGroup(self): return "CG1"
+class _AttrDst:
+    def __init__(self): self.fades = None; self.cg = None
+    def SetFades(self, f): self.fades = f; return True
+    def AssignToColorGroup(self, cg): self.cg = cg; return True
+_asrc, _adst = _AttrSrc(), _AttrDst()
+_ok_ca = ns["_copy_item_attributes_and_extras"](_asrc, _adst, video_only=True)
+check("_copy_item_attributes_and_extras copies attributes, fades, and ColorGroup",
+      (_ok_ca, _asrc.opts.get("allVideoAttributes"), _adst.fades, _adst.cg),
+      (True, True, {"FadeIn": 6, "FadeOut": 0}, "CG1"))
+
+class _DirectUidProj:
+    def __init__(self, tl): self._tl = tl; self.scan_called = False
+    def GetTimelineFromUniqueId(self, uid): return self._tl if uid == "u1" else None
+    def GetTimelineCount(self): self.scan_called = True; return 0
+class _SimpleTL:
+    def GetName(self): return "SrcTL"
+_dp = _DirectUidProj(_SimpleTL())
+_res_uid, _miss_uid = ns["resolve_timelines_by_source_record"](_dp, [{"uid": "u1", "name": "SrcTL"}])
+check("resolve_timelines_by_source_record uses GetTimelineFromUniqueId without full scan",
+      (len(_res_uid), _miss_uid, _dp.scan_called), (1, [], False))
 
 # ---------------------------------------------------------------------------
 

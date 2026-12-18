@@ -21,7 +21,7 @@
 """
 DCTL Report
 ===========
-Version: 1.4
+Version: 1.5
 
 Scans the currently-open DaVinci Resolve project (or an offline .drp / .drt
 file) for every LUT, DCTL (including encrypted .dctle and recursive #include
@@ -876,6 +876,73 @@ def parse_ofx_binary_paths(text: str) -> dict[str, str]:
     return out
 
 
+def load_live_effects_info(resolve_app):
+    """Query Resolve.GetEffectsList() and IsStudio() when available (Resolve 21+).
+
+    Returns (live_ids_lower_set, is_studio_bool_or_None).
+    """
+    if resolve_app is None:
+        return None, None
+    is_studio = None
+    st_fn = getattr(resolve_app, "IsStudio", None)
+    if callable(st_fn):
+        try:
+            is_studio = bool(st_fn())
+        except Exception:
+            is_studio = None
+    fx_fn = getattr(resolve_app, "GetEffectsList", None)
+    if not callable(fx_fn):
+        return None, is_studio
+    live_ids = set()
+    found_any = False
+    for media_type in ("video", "audio"):
+        try:
+            fx_list = fx_fn(media_type) or []
+        except TypeError:
+            try:
+                fx_list = fx_fn() or []
+            except Exception:
+                fx_list = []
+        except Exception:
+            fx_list = []
+        if fx_list:
+            found_any = True
+        for fx in fx_list:
+            if isinstance(fx, dict):
+                fid = str(fx.get("id") or "").strip().lower()
+                if fid:
+                    live_ids.add(fid)
+    return (live_ids if found_any else None), is_studio
+
+
+def validate_dctl_file(resolve_app, dctl_path: str) -> str:
+    """Validate a standalone .dctl file via Resolve.ValidateDCTL() (Resolve 21+).
+
+    Returns empty string on pass or unavailable, or an error/skip note.
+    """
+    if not resolve_app or not dctl_path:
+        return ""
+    if not dctl_path.lower().endswith(".dctl"):
+        return ""
+    validator = getattr(resolve_app, "ValidateDCTL", None)
+    if not callable(validator):
+        return ""
+    try:
+        with open(dctl_path, "r", encoding="utf-8", errors="replace") as f:
+            source = f.read()
+    except OSError as e:
+        return f"could not read for compile check: {e}"
+    if re.search(r'^\s*#\s*include\s*"[^"]+"', source, re.MULTILINE):
+        return "skipped compile check (local #include)"
+    try:
+        err = validator(source)
+    except Exception as e:
+        return f"compile check error: {e}"
+    if err:
+        return f"DCTL compile error: {str(err).strip()}"
+    return ""
+
+
 def load_installed_plugins():
     """Return (plugins, cache_path, binary_paths); plugins is None when unavailable."""
     for path in ofx_plugin_cache_paths():
@@ -892,7 +959,9 @@ def load_installed_plugins():
 
 
 def classify_plugin(plugin_id: str, installed, exists=None,
-                    binary_paths: Optional[dict] = None) -> dict:
+                    binary_paths: Optional[dict] = None,
+                    live_effects: Optional[set] = None,
+                    is_studio: Optional[bool] = None) -> dict:
     """Decide whether a plugin identifier is available on this machine."""
     if exists is None:
         exists = os.path.exists
@@ -900,11 +969,35 @@ def classify_plugin(plugin_id: str, installed, exists=None,
     low = plugin_id.lower()
     if low.startswith(BUILTIN_PLUGIN_PREFIX):
         out["status"] = "builtin"
-        out["note"] = BUILTIN_PLUGIN_NOTE
+        if live_effects is not None and low not in live_effects:
+            out["status"] = "missing"
+            if is_studio is False:
+                out["note"] = "built-in ResolveFX unavailable (Resolve Free edition)"
+            else:
+                out["note"] = "built-in ResolveFX not loaded in current Resolve instance"
+        elif is_studio is False:
+            out["note"] = f"{BUILTIN_PLUGIN_NOTE} (Free edition)"
+        else:
+            out["note"] = BUILTIN_PLUGIN_NOTE
+        return out
+    if live_effects is not None and low in live_effects:
+        out["status"] = "found"
+        out["note"] = "verified loaded via Resolve GetEffectsList()"
+        if installed:
+            entries = installed.get(low) or []
+            if entries:
+                best = entries[-1]
+                out["bundle"] = best.get("bundle", "")
+                out["label"] = best.get("label", "")
+                out["version"] = best.get("version", "")
         return out
     if installed is None:
-        out["status"] = "unknown"
-        out["note"] = "Resolve's OFX plugin cache was not found"
+        if live_effects is not None:
+            out["status"] = "missing"
+            out["note"] = "not loaded in Resolve GetEffectsList() (plugin cache not found)"
+        else:
+            out["status"] = "unknown"
+            out["note"] = "Resolve's OFX plugin cache was not found"
         return out
     entries = installed.get(low) or []
     if not entries:
@@ -945,9 +1038,13 @@ def classify_plugin(plugin_id: str, installed, exists=None,
     return out
 
 
-def apply_plugin_status(ref, installed, binary_paths: Optional[dict] = None) -> None:
+def apply_plugin_status(ref, installed, binary_paths: Optional[dict] = None,
+                        live_effects: Optional[set] = None,
+                        is_studio: Optional[bool] = None) -> None:
     """Fill in a Plugin Reference from classify_plugin()."""
-    info = classify_plugin(ref.path, installed, binary_paths=binary_paths)
+    info = classify_plugin(
+        ref.path, installed, binary_paths=binary_paths,
+        live_effects=live_effects, is_studio=is_studio)
     ref.builtin = info["status"] == "builtin"
     ref.unknown = info["status"] == "unknown"
     ref.resolved = info["bundle"] if info["status"] == "found" else None
@@ -1829,6 +1926,7 @@ if _PYSIDE6_ERROR is None:
             result.roots = roots
             lut_index = build_lut_index(roots)
             installed, result.plugin_cache, binary_paths = load_installed_plugins()
+            live_effects, is_studio = load_live_effects_info(self.resolve_app)
 
             extra_includes = []
             for ref in result.refs:
@@ -1838,6 +1936,9 @@ if _PYSIDE6_ERROR is None:
                     if notes and not ref.note:
                         ref.note = "; ".join(notes)
                     if ref.resolved and ref.norm_path.endswith(".dctl"):
+                        val_note = validate_dctl_file(self.resolve_app, ref.resolved)
+                        if val_note:
+                            ref.note = f"{ref.note}; {val_note}" if ref.note else val_note
                         for inc_str, inc_res, parent in find_dctl_includes(
                                 ref.resolved, roots, index=lut_index):
                             inc_ref = Reference(
@@ -1849,7 +1950,9 @@ if _PYSIDE6_ERROR is None:
                             )
                             extra_includes.append(inc_ref)
                 else:
-                    apply_plugin_status(ref, installed, binary_paths=binary_paths)
+                    apply_plugin_status(
+                        ref, installed, binary_paths=binary_paths,
+                        live_effects=live_effects, is_studio=is_studio)
 
             for inc_ref in extra_includes:
                 k = (inc_ref.kind, inc_ref.norm_path)
