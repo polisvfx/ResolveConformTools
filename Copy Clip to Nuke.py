@@ -20,7 +20,7 @@
 #
 """
 Copy Clip to Nuke
-Version: 1.5
+Version: 1.6
 
 Copies the selected DaVinci Resolve timeline clip's file path, editorial data,
 and metadata into a Nuke-ready format on the clipboard.
@@ -49,7 +49,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 # ---------------------------------------------------------------------------
@@ -145,6 +145,7 @@ class ClipData:
     drop_frame: bool = False
     is_retimed: bool = False
     retime_speed: float = 100.0
+    editorial_metadata: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -509,19 +510,121 @@ def pick_export_item(timeline) -> Optional[ItemPick]:
 # Resolve Data Extraction
 # ---------------------------------------------------------------------------
 
+_EDITORIAL_TRANSFORM_DEFAULTS = {
+    "Pan": 0.0,
+    "Tilt": 0.0,
+    "ZoomX": 1.0,
+    "ZoomY": 1.0,
+    "RotationAngle": 0.0,
+    "AnchorPointX": 0.0,
+    "AnchorPointY": 0.0,
+    "CropLeft": 0.0,
+    "CropRight": 0.0,
+    "CropTop": 0.0,
+    "CropBottom": 0.0,
+    "Opacity": 100.0,
+    "Distortion": 0.0,
+}
+
+
+def _extract_editorial_metadata(timeline_item) -> dict:
+    """Read non-default Transform/Crop/Flip/Opacity via TimelineItem.GetProperties()."""
+    props = None
+    getter = getattr(timeline_item, "GetProperties", None)
+    if callable(getter):
+        try:
+            res = getter()
+            if isinstance(res, dict):
+                props = res
+        except Exception:
+            props = None
+    if props is None:
+        pg = getattr(timeline_item, "GetProperty", None)
+        if callable(pg):
+            try:
+                res = pg()
+                if isinstance(res, dict):
+                    props = res
+            except Exception:
+                props = None
+    if not props:
+        return {}
+    meta: dict = {}
+    for key, default_val in _EDITORIAL_TRANSFORM_DEFAULTS.items():
+        if key not in props:
+            continue
+        raw = props[key]
+        if raw in (None, ""):
+            continue
+        try:
+            fval = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if abs(fval - default_val) > 1e-4:
+            meta[f"resolve/{key[0].lower() + key[1:]}"] = f"{fval:g}"
+    for key in ("FlipX", "FlipY"):
+        if props.get(key):
+            meta[f"resolve/{key[0].lower() + key[1:]}"] = "true"
+    return meta
+
+
+def _read_clip_properties_batch(media_pool_item) -> dict:
+    """Fetch all non-empty clip properties in one IPC call when supported."""
+    getter = getattr(media_pool_item, "GetClipProperty", None)
+    if not callable(getter):
+        return {}
+    try:
+        res = getter(None, {"skipEmpty": True})
+        if isinstance(res, dict):
+            return res
+    except TypeError:
+        pass
+    except Exception:
+        pass
+    try:
+        res = getter()
+        if isinstance(res, dict):
+            return res
+    except Exception:
+        pass
+    return {}
+
+
 def get_selected_clip_data(timeline, timeline_item) -> Optional[ClipData]:
     """Extract all clip data from the chosen timeline item.
 
     Returns None if the item has no media pool item (e.g. generators,
     compound clips) or if required properties cannot be read.
     """
+    cc_getter = getattr(timeline_item, "GetCompoundClip", None)
+    if callable(cc_getter):
+        try:
+            cc = cc_getter()
+        except Exception:
+            cc = None
+        if cc is not None:
+            try:
+                cc_name = cc.GetName() or timeline_item.GetName() or "Compound"
+            except Exception:
+                cc_name = "Compound"
+            print(f"Error: '{cc_name}' is a Compound Clip. Open or decompose it "
+                  "to export its underlying plate(s) to Nuke.")
+            return None
+
     media_pool_item = timeline_item.GetMediaPoolItem()
     if media_pool_item is None:
         print("Error: The chosen timeline clip has no media pool item "
               "(generators and compound clips are not supported).")
         return None
 
-    file_path = media_pool_item.GetClipProperty("File Path")
+    clip_props = _read_clip_properties_batch(media_pool_item)
+
+    def _cp(key: str):
+        if clip_props:
+            return clip_props.get(key)
+        return media_pool_item.GetClipProperty(key)
+
+    file_path = _cp("File Path")
     if not file_path:
         print("Error: Could not read File Path from the selected clip.")
         return None
@@ -530,7 +633,7 @@ def get_selected_clip_data(timeline, timeline_item) -> Optional[ClipData]:
     nuke_path = file_path.replace("\\", "/")
 
     # -- Reel name ----------------------------------------------------------
-    reel_name = media_pool_item.GetClipProperty("Reel Name") or ""
+    reel_name = _cp("Reel Name") or ""
     if not reel_name:
         base_name = os.path.splitext(os.path.basename(file_path))[0]
         m = re.match(r"([A-Z]\d+[A-Z]\d+_\d+_[A-Z]+)", base_name)
@@ -539,23 +642,11 @@ def get_selected_clip_data(timeline, timeline_item) -> Optional[ClipData]:
     # -- Resolution ---------------------------------------------------------
     width: Optional[int] = None
     height: Optional[int] = None
-    res_x = media_pool_item.GetClipProperty("Resolution X")
-    res_y = media_pool_item.GetClipProperty("Resolution Y")
-    if res_x and res_y and str(res_x).strip() and str(res_y).strip():
-        try:
-            width = int(res_x)
-            height = int(res_y)
-        except (ValueError, TypeError):
-            width, height = None, None
-
-    if width is None:
-        resolution = media_pool_item.GetClipProperty("Resolution")
-        if resolution:
-            m = re.match(r"(\d+)\s*x\s*(\d+)", str(resolution))
-            if m:
-                width, height = int(m.group(1)), int(m.group(2))
-                print(f"  Resolution: {width}x{height} "
-                      "(from the combined Resolution property)")
+    resolution = _cp("Resolution")
+    if resolution:
+        m = re.match(r"(\d+)\s*x\s*(\d+)", str(resolution))
+        if m:
+            width, height = int(m.group(1)), int(m.group(2))
 
     if width is None:
         width, height = 1920, 1080
@@ -564,21 +655,34 @@ def get_selected_clip_data(timeline, timeline_item) -> Optional[ClipData]:
 
     # -- FPS & Drop-frame ---------------------------------------------------
     raw_tl_fps = None
-    try:
-        raw_tl_fps = timeline.GetSetting("timelineFrameRate")
-    except Exception:
-        raw_tl_fps = None
+    df_raw = ""
+    tl_settings_fn = getattr(timeline, "GetSettings", None)
+    tl_settings = None
+    if callable(tl_settings_fn):
+        try:
+            res = tl_settings_fn()
+            if isinstance(res, dict):
+                tl_settings = res
+        except Exception:
+            tl_settings = None
+    if tl_settings is not None:
+        raw_tl_fps = tl_settings.get("timelineFrameRate")
+        df_raw = str(tl_settings.get("timelineDropFrameTimecode") or "")
+    else:
+        try:
+            raw_tl_fps = timeline.GetSetting("timelineFrameRate")
+        except Exception:
+            raw_tl_fps = None
+        try:
+            df_raw = str(timeline.GetSetting("timelineDropFrameTimecode") or "")
+        except Exception:
+            df_raw = ""
     timeline_fps = _parse_fps(raw_tl_fps)
-    df_flag = False
-    try:
-        df_raw = str(timeline.GetSetting("timelineDropFrameTimecode") or "")
-        df_flag = df_raw in ("1", "True", "true") or (
-            isinstance(raw_tl_fps, str) and "df" in raw_tl_fps.lower()
-        )
-    except Exception:
-        df_flag = False
+    df_flag = df_raw in ("1", "True", "true") or (
+        isinstance(raw_tl_fps, str) and "df" in raw_tl_fps.lower()
+    )
 
-    clip_fps = _parse_fps(media_pool_item.GetClipProperty("FPS"))
+    clip_fps = _parse_fps(_cp("FPS"))
     if clip_fps is None and timeline_fps is not None:
         clip_fps = timeline_fps
         print(f"  FPS: {clip_fps} (from the timeline frame rate)")
@@ -618,7 +722,7 @@ def get_selected_clip_data(timeline, timeline_item) -> Optional[ClipData]:
 
         seq_dur: Optional[int] = None
         for prop in ("Frames", "Full Duration", "Duration"):
-            val = media_pool_item.GetClipProperty(prop)
+            val = _cp(prop)
             if val:
                 try:
                     seq_dur = int(val)
@@ -677,6 +781,12 @@ def get_selected_clip_data(timeline, timeline_item) -> Optional[ClipData]:
         except Exception:
             pass
 
+    editorial_meta = _extract_editorial_metadata(timeline_item)
+    if editorial_meta:
+        summary_pairs = ", ".join(f"{k}={v}" for k, v in editorial_meta.items())
+        print(f"  Warning: Editorial transform/repo present on '{shot_name or reel_name}': "
+              f"{summary_pairs} (stamped into ModifyMetaData).")
+
     return ClipData(
         file_path=file_path,
         nuke_path=nuke_path,
@@ -695,6 +805,7 @@ def get_selected_clip_data(timeline, timeline_item) -> Optional[ClipData]:
         drop_frame=df_flag,
         is_retimed=is_retimed,
         retime_speed=retime_speed,
+        editorial_metadata=editorial_meta,
     )
 
 
@@ -727,6 +838,8 @@ def _python_clip_chain_sections(clip: ClipData, settings: NukeSettings,
                   f"{{set exr/owner {_tcl_meta_value(clip.reel_name)}}}"]
     if settings.use_clip_name and clip.shot_name:
         meta_pairs.append(f"{{set exr/shotName {_tcl_meta_value(clip.shot_name)}}}")
+    for mkey, mval in (clip.editorial_metadata or {}).items():
+        meta_pairs.append(f"{{set {mkey} {_tcl_meta_value(str(mval))}}}")
     meta_script_literal = json.dumps("\n".join(meta_pairs))
 
     return [
@@ -978,6 +1091,8 @@ def _tcl_clip_chain_lines(clip: ClipData, settings: NukeSettings,
     lines.append(f"  {{set exr/owner {_tcl_meta_value(clip.reel_name)}}}")
     if settings.use_clip_name and clip.shot_name:
         lines.append(f"  {{set exr/shotName {_tcl_meta_value(clip.shot_name)}}}")
+    for mkey, mval in (clip.editorial_metadata or {}).items():
+        lines.append(f"  {{set {mkey} {_tcl_meta_value(str(mval))}}}")
     lines.append(" }")
     lines.append(f" name {_tcl_quote(meta_name)}")
     lines.append(" selected true")

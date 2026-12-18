@@ -20,7 +20,7 @@
 --
 
 -- Unified Shot Numbering script for DaVinci Resolve timelines
--- Version: 2.1
+-- Version: 2.2
 -- Supports three numbering targets:
 --   1. Timeline Clip Name (TimelineItem:SetName, DaVinci Resolve 20.2+)
 --      Each timeline instance is renamed independently without modifying the Media Pool.
@@ -37,7 +37,7 @@
 -- is chosen and nothing (or no video clip) is selected, the script aborts safely
 -- without modifying any clips, metadata, or markers.
 
-local SCRIPT_VERSION = "2.1"
+local SCRIPT_VERSION = "2.2"
 local PREFS_KEY = "ResolveConformTools.ShotNumbering"
 local LEGACY_CLIPNAME_PREFS_KEY = "ResolveConformTools.ShotNumberingClipName"
 
@@ -146,8 +146,8 @@ function GetTimelineSelection(tl)
     local ok = pcall(function()
         local sel = tl:GetSelectedClips()
         if type(sel) == "table" then
-            for _, item in pairs(sel) do
-                if item then table.insert(items, item) end
+            for k, item in pairs(sel) do
+                if k ~= "__flags" and (type(item) == "userdata" or type(item) == "table") then table.insert(items, item) end
             end
         end
     end)
@@ -279,7 +279,7 @@ end
 
 
 -- Function to get all timeline items ordered by their position
-function GetOrderedTimelineItems(tl, skipDisabled)
+function GetOrderedTimelineItems(tl, skipDisabled, transitionsOut)
     tl = tl or GetActiveTimeline()
     skipDisabled = (skipDisabled == true)
     local trackTypes = {"video"}
@@ -290,10 +290,24 @@ function GetOrderedTimelineItems(tl, skipDisabled)
             if not (skipDisabled and not isTrackEnabled(tl, trackType, trackIndex)) then
                 local trackItems = tl:GetItemListInTrack(trackType, trackIndex)
                 if trackItems then
+                    if transitionsOut and not transitionsOut[trackIndex] then
+                        transitionsOut[trackIndex] = {}
+                    end
                     for _, item in ipairs(trackItems) do
                         local itemType = nil
                         pcall(function() itemType = item:GetType() end)
-                        if itemType ~= "transition" and itemType ~= "generator" then
+                        if itemType == "transition" then
+                            if transitionsOut then
+                                local s, e = nil, nil
+                                pcall(function()
+                                    s = item:GetStart()
+                                    e = item:GetEnd()
+                                end)
+                                if type(s) == "number" and type(e) == "number" then
+                                    table.insert(transitionsOut[trackIndex], { startFrame = s, endFrame = e })
+                                end
+                            end
+                        elseif itemType ~= "generator" then
                             if not (skipDisabled and not isClipEnabled(item)) then
                                 table.insert(allItems, {
                                     item = item,
@@ -670,11 +684,23 @@ end
 
 
 local function hasSetNameAPI(tl)
-    local items = GetOrderedTimelineItems(tl, false)
-    if #items == 0 then return true end
-    local present = false
-    pcall(function() present = (items[1].item.SetName ~= nil) end)
-    return present
+    if not tl then return true end
+    local trackCount = 0
+    pcall(function() trackCount = tl:GetTrackCount("video") or 0 end)
+    for trackIndex = 1, trackCount do
+        local trackItems = nil
+        pcall(function() trackItems = tl:GetItemListInTrack("video", trackIndex) end)
+        if type(trackItems) == "table" and #trackItems > 0 then
+            for _, item in ipairs(trackItems) do
+                if item ~= nil then
+                    local present = false
+                    pcall(function() present = (item.SetName ~= nil) end)
+                    return present
+                end
+            end
+        end
+    end
+    return true
 end
 
 
@@ -827,8 +853,8 @@ local function buildFolderCache(mp, cache, folder, depth)
     local clips = nil
     pcall(function() clips = folder:GetClipList() end)
     if type(clips) == "table" then
-        for _, clip in pairs(clips) do
-            if clip ~= nil then
+        for k, clip in pairs(clips) do
+            if k ~= "__flags" and (type(clip) == "userdata" or type(clip) == "table") then
                 local k = MediaPoolItemKey(clip)
                 if k then cache[k] = folder end
             end
@@ -837,8 +863,10 @@ local function buildFolderCache(mp, cache, folder, depth)
     local subs = nil
     pcall(function() subs = folder:GetSubFolderList() end)
     if type(subs) == "table" then
-        for _, sub in pairs(subs) do
-            buildFolderCache(mp, cache, sub, depth + 1)
+        for k, sub in pairs(subs) do
+            if k ~= "__flags" and (type(sub) == "userdata" or type(sub) == "table") then
+                buildFolderCache(mp, cache, sub, depth + 1)
+            end
         end
     end
 end
@@ -884,11 +912,13 @@ function FindOrCreateSubFolder(mp, baseFolder, name)
     local subs = nil
     pcall(function() subs = baseFolder:GetSubFolderList() end)
     if type(subs) == "table" then
-        for _, sub in pairs(subs) do
-            local subName = nil
-            pcall(function() subName = sub:GetName() end)
-            if subName == name then
-                return sub, false
+        for k, sub in pairs(subs) do
+            if k ~= "__flags" and (type(sub) == "userdata" or type(sub) == "table") then
+                local subName = nil
+                pcall(function() subName = sub:GetName() end)
+                if subName == name then
+                    return sub, false
+                end
             end
         end
     end
@@ -898,11 +928,18 @@ function FindOrCreateSubFolder(mp, baseFolder, name)
 end
 
 
+local function getClipPropertiesSkipEmpty(mpi)
+    local props = nil
+    local ok = pcall(function() props = mpi:GetClipProperty(nil, { skipEmpty = true }) end)
+    if ok and type(props) == "table" then return props end
+    pcall(function() props = mpi:GetClipProperty() end)
+    return props
+end
+
 function BuildSourceSnapshot(srcMpi)
     if srcMpi == nil then return nil end
 
-    local props = nil
-    pcall(function() props = srcMpi:GetClipProperty() end)
+    local props = getClipPropertiesSkipEmpty(srcMpi)
     if type(props) ~= "table" then
         props = {}
         pcall(function() props["File Path"] = srcMpi:GetClipProperty("File Path") end)
@@ -973,6 +1010,19 @@ function CanDuplicateItem(timelineItem, mediaPoolItem, itemData, trackTransition
     pcall(function() nestedTl = mediaPoolItem:GetTimeline() end)
     if nestedTl ~= nil then
         return false, "nested timeline clips cannot be duplicated"
+    end
+
+    local nestedCc = nil
+    pcall(function()
+        if timelineItem.GetCompoundClip ~= nil then nestedCc = timelineItem:GetCompoundClip() end
+    end)
+    if nestedCc == nil then
+        pcall(function()
+            if mediaPoolItem.GetCompoundClip ~= nil then nestedCc = mediaPoolItem:GetCompoundClip() end
+        end)
+    end
+    if nestedCc ~= nil then
+        return false, "compound clips cannot be duplicated"
     end
 
     local hasTakeApi = false
@@ -1065,9 +1115,8 @@ function CloneMediaPoolItemAttributes(srcMpi, dstMpi, opts, srcSnapshot)
         end
     end
 
-    -- Read destination clip properties once (0-arg) and only write diffs.
-    local dstProps = nil
-    pcall(function() dstProps = dstMpi:GetClipProperty() end)
+    -- Read destination clip properties once (skipEmpty when supported) and only write diffs.
+    local dstProps = getClipPropertiesSkipEmpty(dstMpi)
     local hasDstPropsTable = (type(dstProps) == "table")
 
     for _, propName in ipairs(CLONE_CLIP_PROPERTIES) do
@@ -1150,11 +1199,13 @@ function CreateTempStagingFolder(mp)
     local subs = nil
     pcall(function() subs = root:GetSubFolderList() end)
     if type(subs) == "table" then
-        for _, sub in pairs(subs) do
-            local nm = nil
-            pcall(function() nm = sub:GetName() end)
-            if type(nm) == "string" and nm ~= "" then
-                existing[nm] = true
+        for k, sub in pairs(subs) do
+            if k ~= "__flags" and (type(sub) == "userdata" or type(sub) == "table") then
+                local nm = nil
+                pcall(function() nm = sub:GetName() end)
+                if type(nm) == "string" and nm ~= "" then
+                    existing[nm] = true
+                end
             end
         end
     end
@@ -1213,9 +1264,11 @@ function DuplicateMediaPoolItem(mp, srcMpi, opts, folderCache, srcSnapshot)
         local clips = nil
         pcall(function() clips = folder:GetClipList() end)
         if type(clips) == "table" then
-            for _, c in pairs(clips) do
-                local k = MediaPoolItemKey(c)
-                if k then keys[k] = true end
+            for k, c in pairs(clips) do
+                if k ~= "__flags" and (type(c) == "userdata" or type(c) == "table") then
+                    local ck = MediaPoolItemKey(c)
+                    if ck then keys[ck] = true end
+                end
             end
         end
         return keys
@@ -1230,10 +1283,12 @@ function DuplicateMediaPoolItem(mp, srcMpi, opts, folderCache, srcSnapshot)
             pcall(function() imported = mp:ImportMedia({ { FilePath = filePath } }) end)
         end
         if type(imported) == "table" then
-            for _, cand in pairs(imported) do
-                local k = MediaPoolItemKey(cand)
-                if k and not existingKeys[k] then
-                    return cand
+            for k, cand in pairs(imported) do
+                if k ~= "__flags" and (type(cand) == "userdata" or type(cand) == "table") then
+                    local ck = MediaPoolItemKey(cand)
+                    if ck and not existingKeys[ck] then
+                        return cand
+                    end
                 end
             end
         end
@@ -1296,20 +1351,22 @@ local function matchImportedToJobs(imported, jobs, existingKeys)
     if type(imported) ~= "table" or #jobs == 0 then return end
 
     local unclaimed = {}
-    for _, cand in pairs(imported) do
-        local k = MediaPoolItemKey(cand)
-        if k and not existingKeys[k] then
-            local fp, fn = nil, nil
-            pcall(function() fp = cand:GetClipProperty("File Path") end)
-            pcall(function() fn = cand:GetClipProperty("File Name") end)
-            local entry = {
-                item = cand,
-                key = k,
-                normPath = NormalizeFilePath(fp),
-                fileNameLower = (type(fn) == "string") and fn:lower() or "",
-                used = false,
-            }
-            table.insert(unclaimed, entry)
+    for idx, cand in pairs(imported) do
+        if idx ~= "__flags" and (type(cand) == "userdata" or type(cand) == "table") then
+            local k = MediaPoolItemKey(cand)
+            if k and not existingKeys[k] then
+                local fp, fn = nil, nil
+                pcall(function() fp = cand:GetClipProperty("File Path") end)
+                pcall(function() fn = cand:GetClipProperty("File Name") end)
+                local entry = {
+                    item = cand,
+                    key = k,
+                    normPath = NormalizeFilePath(fp),
+                    fileNameLower = (type(fn) == "string") and fn:lower() or "",
+                    used = false,
+                }
+                table.insert(unclaimed, entry)
+            end
         end
     end
 
@@ -1471,9 +1528,11 @@ function BatchDuplicateMediaPoolItems(mp, dupJobs, opts, folderCache, sourceSnap
             local stageClips = nil
             pcall(function() stageClips = stagingFolder:GetClipList() end)
             if type(stageClips) == "table" then
-                for _, c in pairs(stageClips) do
-                    local k = MediaPoolItemKey(c)
-                    if k then existingKeys[k] = true end
+                for idx, c in pairs(stageClips) do
+                    if idx ~= "__flags" and (type(c) == "userdata" or type(c) == "table") then
+                        local k = MediaPoolItemKey(c)
+                        if k then existingKeys[k] = true end
+                    end
                 end
             end
             for _, job in ipairs(waveJobs) do
@@ -2406,12 +2465,17 @@ function Main()
     local tl = GetActiveTimeline()
     print(string.format("  Timeline: %s", tl:GetName()))
 
-    local items = GetOrderedTimelineItems(tl, skipDisabled)
+    local collectedTransitions = duplicateMediaPool and {} or nil
+    local items = GetOrderedTimelineItems(tl, skipDisabled, collectedTransitions)
     if #items == 0 then print("\nNo video clips found on the timeline."); return false end
 
-    if targetMode == MODE_TIMELINE_NAME and not hasSetNameAPI(tl) then
-        print("\nError: TimelineItem:SetName() is not available on this Resolve build (requires 20.2+).")
-        return false
+    if targetMode == MODE_TIMELINE_NAME then
+        local present = false
+        pcall(function() present = (items[1].item.SetName ~= nil) end)
+        if not present then
+            print("\nError: TimelineItem:SetName() is not available on this Resolve build (requires 20.2+).")
+            return false
+        end
     end
 
     local orderedItems, selectedOnly, scopeLabel, aborted =
@@ -2459,6 +2523,7 @@ function Main()
                 items = dupItems
                 orderedItems = dupItems
                 selectedOnly = dupSel
+                collectedTransitions = nil
                 print(string.format("  Duplicated Timeline: '%s' -> '%s' (active)",
                     tostring(origTlName or "Timeline"), tostring(newTlName or "Copy")))
             end
@@ -2578,7 +2643,7 @@ function Main()
                 end
             end
 
-            local trackTransitions = duplicateMediaPool and GetTrackTransitions(tl) or nil
+            local trackTransitions = duplicateMediaPool and (collectedTransitions or GetTrackTransitions(tl)) or nil
             local folderCache = duplicateMediaPool and {} or nil
             local sourceSnapshots = duplicateMediaPool and {} or nil
             local dupJobs = {}

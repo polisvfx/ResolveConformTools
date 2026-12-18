@@ -20,7 +20,7 @@
 #
 """
 Generate All Clips Timeline PRO
-Version: 3.5
+Version: 3.6
 
 Two modes.
 
@@ -76,7 +76,7 @@ from typing import Optional
 # Keep in step with the "Version:" line in the module docstring above — the repo
 # convention is that the docstring is authoritative, this is what gets recorded
 # into the manifest so an old timeline says which build last touched it.
-TOOL_VERSION = "3.5"
+TOOL_VERSION = "3.6"
 PREFS_KEY = "ResolveConformTools.GenAllClipsPRO.prefs"
 DEFAULT_PULL_HANDLES = 0
 MIN_FRAME_DIFF = 3
@@ -729,24 +729,129 @@ def clip_identity_key(media_pool_item, merge_by_source_file: bool) -> Optional[s
     return media_id or None
 
 
-def _media_bounds(media_item) -> tuple[int, Optional[int]]:
+def _read_tl_fps(holder) -> tuple[str, Optional[float]]:
+    """Read timelineFrameRate via GetSettings() (Resolve 21+), fallback GetSetting()."""
+    if holder is None:
+        return "", None
+    raw = None
+    fn = getattr(holder, "GetSettings", None)
+    if callable(fn):
+        try:
+            s = fn()
+            if isinstance(s, dict) and s.get("timelineFrameRate"):
+                raw = s.get("timelineFrameRate")
+        except Exception:
+            raw = None
+    if not raw:
+        try:
+            raw = holder.GetSetting("timelineFrameRate") or ""
+        except Exception:
+            raw = ""
+    if not raw:
+        return "", None
+    fps_str = str(raw)
+    return fps_str, _parse_fps(fps_str)
+
+
+def _get_cached_clip_props(media_item, props_cache: dict) -> dict:
+    """Fetch and cache clip properties per MediaPoolItem (skipEmpty when supported)."""
+    if media_item is None:
+        return {}
+    try:
+        key = media_item.GetUniqueId() or media_item.GetMediaId() or id(media_item)
+    except Exception:
+        key = id(media_item)
+    if key in props_cache:
+        return props_cache[key]
+    props = {}
+    getter = getattr(media_item, "GetClipProperty", None)
+    if callable(getter):
+        try:
+            res = getter(None, {"skipEmpty": True})
+            if isinstance(res, dict):
+                props = res
+        except TypeError:
+            try:
+                res = getter()
+                if isinstance(res, dict):
+                    props = res
+            except Exception:
+                props = {}
+        except Exception:
+            props = {}
+    props_cache[key] = props
+    return props
+
+
+def _copy_item_attributes_and_extras(src_item, dst_item, video_only: bool = True) -> bool:
+    """Copy grade, transforms, OFX/Fusion effects, fades, and ColorGroup from src to dst."""
+    copied = False
+    ca_fn = getattr(src_item, "CopyAttributes", None)
+    if callable(ca_fn):
+        try:
+            copied = bool(ca_fn([dst_item], {
+                "allVideoAttributes": True,
+                "allAudioAttributes": not video_only,
+                "clipColor": True,
+                "flags": True,
+                "retimeEffect": False,
+            }))
+        except Exception:
+            copied = False
+    if not copied:
+        copier = getattr(src_item, "CopyGrades", None)
+        if callable(copier):
+            try:
+                copied = bool(copier([dst_item]))
+            except Exception:
+                copied = False
+    gf = getattr(src_item, "GetFades", None)
+    sf = getattr(dst_item, "SetFades", None)
+    if callable(gf) and callable(sf):
+        try:
+            fades = gf()
+            if isinstance(fades, dict) and any((fades.get(k) or 0) > 0 for k in ("FadeIn", "FadeOut")):
+                sf(fades)
+        except Exception:
+            pass
+    gg = getattr(src_item, "GetColorGroup", None)
+    ag = getattr(dst_item, "AssignToColorGroup", None)
+    if callable(gg) and callable(ag):
+        try:
+            cg = gg()
+            if cg is not None:
+                ag(cg)
+        except Exception:
+            pass
+    return copied
+
+
+def _media_bounds(media_item, props_cache: Optional[dict] = None) -> tuple[int, Optional[int]]:
     """Return inclusive (media_start, media_end) from GetClipProperty."""
     media_start = 0
     media_end = None
     if media_item is None:
         return media_start, media_end
+    cached = _get_cached_clip_props(media_item, props_cache) if props_cache is not None else {}
     try:
-        raw_start = media_item.GetClipProperty("Start")
+        raw_start = cached.get("Start") if cached else media_item.GetClipProperty("Start")
         if raw_start not in (None, ""):
             media_start = int(raw_start)
     except (TypeError, ValueError, Exception):
         media_start = 0
     try:
-        raw_end = media_item.GetClipProperty("End")
+        raw_end = cached.get("End") if cached else media_item.GetClipProperty("End")
         if raw_end not in (None, ""):
             media_end = int(raw_end)
     except (TypeError, ValueError, Exception):
         media_end = None
+    if media_end is None:
+        try:
+            raw_frames = cached.get("Frames") if cached else media_item.GetClipProperty("Frames")
+            if raw_frames not in (None, "") and int(raw_frames) > 0:
+                media_end = media_start + int(raw_frames) - 1
+        except (TypeError, ValueError, Exception):
+            media_end = None
     return media_start, media_end
 
 
@@ -1500,6 +1605,7 @@ def collect_desired_clips(
     merge_by_source_file: bool,
     sorting_method: str,
     pull_handles: int = 0,
+    expand_compounds: bool = True,
     project=None,
     progress_cb=None,
 ) -> tuple:
@@ -1507,6 +1613,66 @@ def collect_desired_clips(
 
     connection_threshold = max(0, int(connection_threshold))
     handles_amt = max(0, int(pull_handles or 0))
+    props_cache: dict = {}
+
+    def _expand_item(item, idx, trs, visited_cc, outer_window=None):
+        if not expand_compounds:
+            yield (idx, item, trs, outer_window)
+            return
+        cc_fn = getattr(item, "GetCompoundClip", None)
+        if not callable(cc_fn):
+            yield (idx, item, trs, outer_window)
+            return
+        try:
+            cc = cc_fn()
+        except Exception:
+            cc = None
+        if cc is None:
+            yield (idx, item, trs, outer_window)
+            return
+        try:
+            cc_uid = cc.GetUniqueId()
+        except Exception:
+            cc_uid = None
+        if cc_uid and cc_uid in visited_cc:
+            return
+        next_visited = (visited_cc | {cc_uid}) if cc_uid else visited_cc
+        try:
+            cc_start_frame = int(cc.GetStartFrame() or 0)
+        except Exception:
+            cc_start_frame = 0
+        try:
+            cs = item.GetSourceStartFrame()
+            ce = item.GetSourceEndFrame()
+        except Exception:
+            cs = ce = None
+        if cs is None or ce is None:
+            return
+        win_lo = cc_start_frame + min(int(cs), int(ce))
+        win_hi = cc_start_frame + max(int(cs), int(ce))
+        if outer_window is not None:
+            win_lo = max(win_lo, outer_window[0])
+            win_hi = min(win_hi, outer_window[1])
+        try:
+            cc_tracks = int(cc.GetTrackCount("video") or 0)
+        except Exception:
+            cc_tracks = 0
+        for ct in range(1, cc_tracks + 1):
+            if not allow_disabled_clips:
+                try:
+                    if cc.GetIsTrackEnabled("video", ct) is False:
+                        continue
+                except Exception:
+                    pass
+            try:
+                ct_items = cc.GetItemListInTrack("video", ct) or []
+            except Exception:
+                ct_items = []
+            ct_trs = track_transitions(ct_items)
+            for cidx, citem in enumerate(ct_items):
+                if citem is None or is_transition_item(citem):
+                    continue
+                yield from _expand_item(citem, cidx, ct_trs, next_visited, (win_lo, win_hi))
 
     def _p(stage: str, current: int = 0, total: int = 0) -> None:
         if progress_cb is not None:
@@ -1591,12 +1757,32 @@ def collect_desired_clips(
                         print(f"  Track {track_idx}: {len(transitions)} transition(s); "
                               f"their handles are added to the shots they join")
 
-                    for item_index, track_item in enumerate(track_items):
-                        if track_item is None:
-                            print(f"Track item #{item_index + 1} is nil")
+                    expanded_entries = []
+                    for raw_item_index, raw_track_item in enumerate(track_items):
+                        if raw_track_item is None:
+                            print(f"Track item #{raw_item_index + 1} is nil")
                             continue
-                        if is_transition_item(track_item):
+                        if is_transition_item(raw_track_item):
                             continue
+                        _raw_type_fn = getattr(raw_track_item, "GetType", None)
+                        if callable(_raw_type_fn):
+                            try:
+                                if str(_raw_type_fn() or "").lower() == "generator":
+                                    continue
+                            except Exception:
+                                pass
+                        expanded_entries.extend(
+                            _expand_item(raw_track_item, raw_item_index, transitions, set())
+                        )
+
+                    for item_index, track_item, item_transitions, outer_window in expanded_entries:
+                        _ti_type_fn = getattr(track_item, "GetType", None)
+                        if callable(_ti_type_fn):
+                            try:
+                                if str(_ti_type_fn() or "").lower() == "generator":
+                                    continue
+                            except Exception:
+                                pass
 
                         item_name = "Unknown"
                         try:
@@ -1642,14 +1828,33 @@ def collect_desired_clips(
                             print(f"  Could not retrieve frame range for clip: {item_name}")
                             continue
 
-                        media_start, media_end = _media_bounds(media_item)
+                        if outer_window is not None:
+                            try:
+                                it_rec_s = int(track_item.GetStart())
+                                it_rec_e = int(track_item.GetEnd())
+                            except Exception:
+                                it_rec_s = it_rec_e = None
+                            if it_rec_s is not None and it_rec_e is not None:
+                                if it_rec_e <= outer_window[0] or it_rec_s >= outer_window[1]:
+                                    continue
+                                clip_s = max(it_rec_s, outer_window[0]) - it_rec_s
+                                clip_e = it_rec_e - min(it_rec_e, outer_window[1])
+                                if raw_start <= raw_end:
+                                    raw_start += clip_s
+                                    raw_end -= clip_e
+                                else:
+                                    raw_start -= clip_s
+                                    raw_end += clip_e
+
+                        media_start, media_end = _media_bounds(media_item, props_cache=props_cache)
                         item_speed = item_speed_percent(track_item)
                         try:
                             item_duration = int(track_item.GetDuration())
                         except Exception:
                             item_duration = None
+                        _cached_mp = _get_cached_clip_props(media_item, props_cache)
                         try:
-                            clip_type_prop = str(media_item.GetClipProperty("Type") or "")
+                            clip_type_prop = str(_cached_mp.get("Type") if _cached_mp else (media_item.GetClipProperty("Type") or ""))
                         except Exception:
                             clip_type_prop = ""
                         is_still_clip = clip_type_prop.strip().lower() == "still"
@@ -1752,7 +1957,7 @@ def collect_desired_clips(
                                         norm_start = proposed_start
                                         norm_end = proposed_end
 
-                        if transitions and not is_frame_hold:
+                        if item_transitions and not is_frame_hold:
                             try:
                                 rec_start = int(track_item.GetStart())
                                 rec_end = rec_start + int(track_item.GetDuration())
@@ -1760,7 +1965,7 @@ def collect_desired_clips(
                                 rec_start = rec_end = None
                             if rec_start is not None:
                                 head_rec, tail_rec = transition_handle_need(
-                                    rec_start, rec_end, transitions)
+                                    rec_start, rec_end, item_transitions)
                                 if head_rec or tail_rec:
                                     speed = item_speed
                                     if speed is None:
@@ -2957,6 +3162,7 @@ def run_workflow(
     preserve_track_layout: bool,
     merge_by_source_file: bool = True,
     pull_handles: int = 0,
+    expand_compounds: bool = True,
     progress: Optional["ProgressUI"] = None,
 ):
     """Execute the complete timeline generation workflow."""
@@ -3001,6 +3207,7 @@ def run_workflow(
         merge_by_source_file=merge_by_source_file,
         sorting_method=sorting_method,
         pull_handles=pull_handles,
+        expand_compounds=expand_compounds,
         project=project,
         progress_cb=_p,
     )
@@ -3032,15 +3239,11 @@ def run_workflow(
     _timeline_fps_str = ""
     _timeline_fps = None
     for fps_holder in (new_timeline, project):
-        try:
-            raw_fps = fps_holder.GetSetting("timelineFrameRate") or ""
-        except Exception:
-            raw_fps = ""
-        if not raw_fps:
-            continue
-        _timeline_fps_str = str(raw_fps)
-        _timeline_fps = _parse_fps(_timeline_fps_str)
-        if _timeline_fps is not None:
+        _s, _f = _read_tl_fps(fps_holder)
+        if _s:
+            _timeline_fps_str = _s
+        if _f is not None:
+            _timeline_fps = _f
             break
     print(f"Timeline FPS: {_timeline_fps_str or '<unknown>'}")
 
@@ -3756,41 +3959,64 @@ def insert_occupancy(bounds: list, start: int, end: int) -> None:
 def resolve_timelines_by_source_record(project, sources: list) -> tuple:
     """Resolve manifest source records to timelines. Returns (resolved, missing).
 
-    Matches on GetUniqueId() first — it survives renames — and falls back to the
-    recorded name, which is the only thing a human can act on when a uid stops
-    resolving.
+    Uses Project.GetTimelineFromUniqueId() (Resolve 21+) directly per uid and
+    only falls back to scanning GetTimelineByIndex(1..N) when a uid is missing
+    or fails to resolve.
     """
+    uid_getter_fn = getattr(project, "GetTimelineFromUniqueId", None)
+    resolved_by_idx = {}
+    need_scan = False
+    for idx, source in enumerate(sources or []):
+        uid = source.get("uid")
+        if uid and callable(uid_getter_fn):
+            try:
+                tl = uid_getter_fn(uid)
+            except Exception:
+                tl = None
+            if tl is not None:
+                try:
+                    tname = tl.GetName()
+                except Exception:
+                    tname = source.get("name") or uid
+                resolved_by_idx[idx] = (tname, tl)
+                continue
+        need_scan = True
+
     by_uid = {}
     by_name = {}
-    try:
-        count = project.GetTimelineCount()
-    except Exception:
-        count = 0
-    for index in range(1, (count or 0) + 1):
+    if need_scan:
         try:
-            timeline = project.GetTimelineByIndex(index)
+            count = project.GetTimelineCount()
         except Exception:
-            timeline = None
-        if timeline is None:
-            continue
-        try:
-            name = timeline.GetName()
-        except Exception:
-            continue
-        uid = None
-        getter = getattr(timeline, "GetUniqueId", None)
-        if callable(getter):
+            count = 0
+        for index in range(1, (count or 0) + 1):
             try:
-                uid = getter()
+                timeline = project.GetTimelineByIndex(index)
             except Exception:
-                uid = None
-        if uid:
-            by_uid[uid] = (name, timeline)
-        by_name.setdefault(name, (name, timeline))
+                timeline = None
+            if timeline is None:
+                continue
+            try:
+                name = timeline.GetName()
+            except Exception:
+                continue
+            uid = None
+            getter = getattr(timeline, "GetUniqueId", None)
+            if callable(getter):
+                try:
+                    uid = getter()
+                except Exception:
+                    uid = None
+            if uid:
+                by_uid[uid] = (name, timeline)
+            by_name.setdefault(name, (name, timeline))
 
     resolved = []
     missing = []
-    for source in sources or []:
+    for idx, source in enumerate(sources or []):
+        if idx in resolved_by_idx:
+            resolved.append(resolved_by_idx[idx])
+            continue
         uid = source.get("uid")
         name = source.get("name")
         hit = by_uid.get(uid) if uid else None
@@ -3948,6 +4174,8 @@ def run_update_workflow(
     make_room: str = ROOM_SHIFT,
     sync_stacked: bool = True,
     pull_handles: int = 0,
+    expand_compounds: bool = True,
+    close_gaps_after_shorten: bool = False,
 ) -> Optional[dict]:
     """Reconcile the current All Clips timeline against its source timelines.
 
@@ -4035,19 +4263,21 @@ def run_update_workflow(
                   "for. Taking it over; the history is kept.")
             forked = True
 
-    # Build the pre-21.0.4 name fallback map once, for resolve_source_timelines.
-    project_timelines = {}
-    try:
-        timeline_count = project.GetTimelineCount()
-    except Exception:
-        timeline_count = 0
-    for index in range(1, (timeline_count or 0) + 1):
+    # Build the pre-21.0.4 name fallback map lazily, only when Selection/Union runs.
+    def _build_project_timelines():
+        pt = {}
         try:
-            tl = project.GetTimelineByIndex(index)
+            tl_cnt = project.GetTimelineCount()
         except Exception:
-            tl = None
-        if tl is not None:
-            project_timelines[tl.GetName()] = tl
+            tl_cnt = 0
+        for index in range(1, (tl_cnt or 0) + 1):
+            try:
+                tl = project.GetTimelineByIndex(index)
+            except Exception:
+                tl = None
+            if tl is not None:
+                pt[tl.GetName()] = tl
+        return pt
 
     # ---- source timelines -------------------------------------------------
     sources = []
@@ -4062,6 +4292,7 @@ def run_update_workflow(
                   "longer used. Cancel now if that is not what you meant.")
 
     if manifest is None or source_selection_mode in ("Selection", "Union"):
+        project_timelines = _build_project_timelines()
         sources.extend(resolve_source_timelines(
             media_pool, selection_method, project_timelines, progress_cb=_p))
 
@@ -4140,6 +4371,7 @@ def run_update_workflow(
         merge_by_source_file=merge_by_source_file,
         sorting_method="Source Name",
         pull_handles=pull_handles,
+        expand_compounds=expand_compounds,
         project=project,
         progress_cb=_p,
     )
@@ -4311,15 +4543,11 @@ def run_update_workflow(
         return None
 
     timeline_fps = None
-    for getter, name in ((target, "timelineFrameRate"), (project, "timelineFrameRate")):
-        try:
-            raw = getter.GetSetting(name)
-        except Exception:
-            raw = None
-        if raw:
-            timeline_fps = _parse_fps(raw)
-            if timeline_fps is not None:
-                break
+    for fps_holder in (target, project):
+        _s, _f = _read_tl_fps(fps_holder)
+        if _f is not None:
+            timeline_fps = _f
+            break
 
     timeline_start = 0
     start_getter = getattr(target, "GetStartFrame", None)
@@ -4499,12 +4727,7 @@ def run_update_workflow(
             restore_item_state(item, restore_state, r_start, r_end,
                                UPDATE_MARKER_PREFIX)
         if grade_source is not None:
-            copier = getattr(grade_source, "CopyGrades", None)
-            if callable(copier):
-                try:
-                    copier([item])
-                except Exception:
-                    pass
+            _copy_item_attributes_and_extras(grade_source, item, video_only=video_only)
         _annotate_new(
             item, clip_info,
             skip_existing_name=bool(restore_state and restore_state.name),
@@ -4525,11 +4748,21 @@ def run_update_workflow(
         """Undo a _shift_from move across the timeline and in-memory trackers."""
         mover = getattr(target, "MoveItems", None)
         if callable(mover) and moved_items:
-            for orig_start, other in sorted(moved_items, key=lambda pair: pair[0]):
-                try:
-                    mover([other], {"startFrame": orig_start}, False)
-                except Exception:
-                    pass
+            sorted_moved = sorted(moved_items, key=lambda pair: pair[0])
+            leftmost_orig = sorted_moved[0][0]
+            atomic_ok = False
+            try:
+                atomic_ok = bool(mover(
+                    [other for _s, other in sorted_moved],
+                    {"startFrame": leftmost_orig}, False))
+            except Exception:
+                atomic_ok = False
+            if not atomic_ok:
+                for orig_start, other in sorted_moved:
+                    try:
+                        mover([other], {"startFrame": orig_start}, False)
+                    except Exception:
+                        pass
         for track_bounds in occupancy.values():
             for entry in track_bounds:
                 if entry[0] >= point_before + delta:
@@ -4588,10 +4821,16 @@ def run_update_workflow(
                     if other is None:
                         continue
                     if is_transition_item(other):
-                        # How a transition travels with its clips is unmeasured.
-                        print("  This timeline has transitions on it; not "
-                              "shifting clips around them.")
-                        return False
+                        try:
+                            tr_end = int(other.GetEnd())
+                        except Exception:
+                            tr_end = None
+                        if tr_end is None or tr_end > point:
+                            # How a transition travels with its clips is unmeasured.
+                            print("  This timeline has transitions on or after the "
+                                  "shift point; not shifting clips around them.")
+                            return False
+                        continue
                     try:
                         start = int(other.GetStart())
                     except Exception:
@@ -4633,11 +4872,21 @@ def run_update_workflow(
                 print(f"  ERROR: asked Resolve to shift clips from frame "
                       f"{point} by {delta}f, but one moved from {first_orig} "
                       f"to {first_landed}. Rolling back partial shift.")
-                for orig_start, other in sorted(moved_ok, key=lambda p: p[0]):
+                sorted_ok = sorted(moved_ok, key=lambda p: p[0])
+                rb_ok = False
+                if sorted_ok:
                     try:
-                        mover([other], {"startFrame": orig_start}, False)
+                        rb_ok = bool(mover(
+                            [other for _s, other in sorted_ok],
+                            {"startFrame": sorted_ok[0][0]}, False))
                     except Exception:
-                        pass
+                        rb_ok = False
+                if not rb_ok:
+                    for orig_start, other in sorted_ok:
+                        try:
+                            mover([other], {"startFrame": orig_start}, False)
+                        except Exception:
+                            pass
                 return False
             if moved_out is not None:
                 moved_out.extend(moved_ok)
@@ -4692,9 +4941,34 @@ def run_update_workflow(
             clip = stacked_diff.placed
             item = clip.item
             name = clip.name or "stacked clip"
-            if not trim_api_available(item):
-                continue
-            if clip.source_end - clip.source_start < 1:
+            if not trim_api_available(item) or clip.source_end - clip.source_start < 1:
+                set_s = getattr(item, "SetStart", None)
+                set_e = getattr(item, "SetEnd", None)
+                if callable(set_s) and callable(set_e):
+                    bounds = occupancy.setdefault(clip.track_index, [])
+                    index = occupancy_index(bounds, clip.record_start)
+                    if index >= 0:
+                        free_before, free_after = compute_free_space(bounds, index, timeline_start)
+                        new_start = clip.record_start + left_change
+                        new_end = clip.record_end - right_change
+                        if left_change < 0:
+                            new_start = max(clip.record_start - free_before, timeline_start, new_start)
+                        if right_change < 0:
+                            new_end = min(clip.record_end + free_after, new_end)
+                        if new_end > new_start and (new_start != clip.record_start or new_end != clip.record_end):
+                            try:
+                                if new_end > clip.record_end:
+                                    set_e(new_end)
+                                if new_start != clip.record_start:
+                                    set_s(new_start)
+                                if new_end < clip.record_end:
+                                    set_e(new_end)
+                                bounds.pop(index)
+                                insert_occupancy(bounds, new_start, new_end)
+                                clip.record_start, clip.record_end = new_start, new_end
+                                state_box["stacked_synced"] += 1
+                            except Exception:
+                                pass
                 continue
             speed = item_speed_percent(item)
             if speed is not None and abs(speed - 100.0) > 0.01:
@@ -5185,41 +5459,81 @@ def run_update_workflow(
 
         if index >= 0:
             bounds.pop(index)
-        try:
-            deleted = target.DeleteClips([placed.item], False)
-        except Exception:
-            deleted = False
-        if not deleted:
-            print(f"  ERROR: DeleteClips failed for '{label}'; leaving it alone.")
-            if index >= 0:
-                insert_occupancy(bounds, placed.record_start, placed.record_end)
-            return "failed"
 
-        item, status, achieved_start, achieved_end = \
-            append_clip_with_slip_compensation(
-                media_pool, target, clip_info, video_only=video_only,
-                track_index=placed.track_index, record_frame=new_record,
-                timeline_fps=timeline_fps, allow_widening=may_widen)
+        # Prefer move-before-delete when SetPosition + CopyAttributes are available:
+        # keeps placed.item live during append so grades/effects/fades/ColorGroups
+        # transfer across, and rolls back cleanly if append fails.
+        set_pos = getattr(placed.item, "SetPosition", None)
+        can_move_before_delete = (
+            callable(set_pos) and callable(getattr(placed.item, "CopyAttributes", None))
+        )
+        parked = False
+        if can_move_before_delete:
+            park_track = _ensure_update_track() or (placed.track_index + 1)
+            park_frame = max(state_box["cursor"], placed.record_end) + 10000
+            try:
+                parked = bool(set_pos(
+                    {"trackIndex": park_track, "startFrame": park_frame}, False))
+            except Exception:
+                parked = False
 
-        if item is None:
-            print(f"  ERROR: re-append failed for '{label}' (status {status}); "
-                  f"restoring the previous version.")
-            rollback = ClipInfo(media_pool_item=original_mpi or clip_info.media_pool_item,
-                                start_frame=old_src[0], end_frame=old_src[1])
-            back, back_status, _bs, _be = append_clip_with_slip_compensation(
-                media_pool, target, rollback, video_only=video_only,
-                track_index=placed.track_index, record_frame=placed.record_start,
-                timeline_fps=timeline_fps, allow_widening=False)
-            if back is None:
-                print(f"  ERROR: rollback ALSO failed for '{label}'. The clip is "
-                      f"gone from the timeline. Re-add "
-                      f"{old_src[0]}-{old_src[1]} on track "
-                      f"{placed.track_index} at frame {placed.record_start}.")
-            else:
-                _record_placement(back, placed.track_index, placed.record_start)
-                restore_item_state(back, state, old_src[0], old_src[1],
-                                   skip_customdata_prefix=None)
-            return "failed"
+        if parked:
+            item, status, achieved_start, achieved_end = \
+                append_clip_with_slip_compensation(
+                    media_pool, target, clip_info, video_only=video_only,
+                    track_index=placed.track_index, record_frame=new_record,
+                    timeline_fps=timeline_fps, allow_widening=may_widen)
+            if item is None:
+                print(f"  ERROR: re-append failed for '{label}' (status {status}); "
+                      f"moving the original clip back intact.")
+                try:
+                    set_pos({"trackIndex": placed.track_index, "startFrame": placed.record_start}, False)
+                except Exception:
+                    pass
+                if index >= 0:
+                    insert_occupancy(bounds, placed.record_start, placed.record_end)
+                return "failed"
+            _copy_item_attributes_and_extras(placed.item, item, video_only=video_only)
+            try:
+                target.DeleteClips([placed.item], False)
+            except Exception:
+                print(f"  WARNING: could not remove temporary parked clip for '{label}'.")
+        else:
+            try:
+                deleted = target.DeleteClips([placed.item], False)
+            except Exception:
+                deleted = False
+            if not deleted:
+                print(f"  ERROR: DeleteClips failed for '{label}'; leaving it alone.")
+                if index >= 0:
+                    insert_occupancy(bounds, placed.record_start, placed.record_end)
+                return "failed"
+
+            item, status, achieved_start, achieved_end = \
+                append_clip_with_slip_compensation(
+                    media_pool, target, clip_info, video_only=video_only,
+                    track_index=placed.track_index, record_frame=new_record,
+                    timeline_fps=timeline_fps, allow_widening=may_widen)
+
+            if item is None:
+                print(f"  ERROR: re-append failed for '{label}' (status {status}); "
+                      f"restoring the previous version.")
+                rollback = ClipInfo(media_pool_item=original_mpi or clip_info.media_pool_item,
+                                    start_frame=old_src[0], end_frame=old_src[1])
+                back, back_status, _bs, _be = append_clip_with_slip_compensation(
+                    media_pool, target, rollback, video_only=video_only,
+                    track_index=placed.track_index, record_frame=placed.record_start,
+                    timeline_fps=timeline_fps, allow_widening=False)
+                if back is None:
+                    print(f"  ERROR: rollback ALSO failed for '{label}'. The clip is "
+                          f"gone from the timeline. Re-add "
+                          f"{old_src[0]}-{old_src[1]} on track "
+                          f"{placed.track_index} at frame {placed.record_start}.")
+                else:
+                    _record_placement(back, placed.track_index, placed.record_start)
+                    restore_item_state(back, state, old_src[0], old_src[1],
+                                       skip_customdata_prefix=None)
+                return "failed"
 
         _record_placement(item, placed.track_index, new_record)
         restored = restore_item_state(item, state, new_src[0], new_src[1],
@@ -5272,6 +5586,15 @@ def run_update_workflow(
         if write_update_marker(diff.placed.item, "dropped", run_no, note,
                                f"No longer used (run {run_no})"):
             tally["dropped"] += 1
+
+    if close_gaps_after_shorten and (tally.get("shortened", 0) > 0 or tally.get("both", 0) > 0):
+        del_gaps = getattr(target, "DeleteGaps", None)
+        if callable(del_gaps):
+            try:
+                if del_gaps():
+                    print("  Closed gaps left by shortened clip(s) (Timeline.DeleteGaps).")
+            except Exception as exc:
+                print(f"  WARNING: DeleteGaps failed: {exc}")
 
     # ---- record the run ---------------------------------------------------
     run_record = {
@@ -5670,6 +5993,25 @@ def build_and_show_ui() -> Optional[dict]:
                 ),
             }),
             ui.CheckBox({
+                "ID": "expandCompounds",
+                "Text": "Expand compound clips",
+                "Checked": True,
+                "ToolTip": (
+                    "When ON (default): descends into compound clips on source "
+                    "timelines and collects their underlying camera originals "
+                    "clipped to the compound clip's used range."
+                ),
+            }),
+            ui.CheckBox({
+                "ID": "closeGaps",
+                "Text": "Update only: close gaps after shortening",
+                "Checked": False,
+                "ToolTip": (
+                    "When ON: calls Timeline.DeleteGaps() after an update run "
+                    "that shortened clips. Ripples timeline timecode."
+                ),
+            }),
+            ui.CheckBox({
                 "ID": "dryRun",
                 "Text": "Update only: dry run (report the plan, change nothing)",
                 "Checked": False,
@@ -5766,6 +6108,8 @@ def build_and_show_ui() -> Optional[dict]:
         ("mergeBySourceFile", "merge_by_source_file"),
         ("syncStacked", "sync_stacked"),
         ("protectGradedClips", "protect_graded_clips"),
+        ("expandCompounds", "expand_compounds"),
+        ("closeGaps", "close_gaps_after_shorten"),
         ("dryRun", "dry_run"),
     ):
         if pref_key in saved_prefs:
@@ -5870,6 +6214,8 @@ def build_and_show_ui() -> Optional[dict]:
         "preserve_track_layout": itm["preserveTrackLayout"].Checked,
         "merge_by_source_file": itm["mergeBySourceFile"].Checked,
         "protect_graded_clips": itm["protectGradedClips"].Checked,
+        "expand_compounds": itm["expandCompounds"].Checked,
+        "close_gaps_after_shorten": itm["closeGaps"].Checked,
         "make_room": dict(ROOM_MODES).get(itm["makeRoom"].CurrentText, ROOM_SHIFT),
         "sync_stacked": itm["syncStacked"].Checked,
         "dry_run": itm["dryRun"].Checked,
@@ -6042,6 +6388,8 @@ def main():
                 call["protect_graded_clips"] = params["protect_graded_clips"]
                 call["make_room"] = params["make_room"]
                 call["sync_stacked"] = params["sync_stacked"]
+                call["expand_compounds"] = params.get("expand_compounds", True)
+                call["close_gaps_after_shorten"] = params.get("close_gaps_after_shorten", False)
                 call["dry_run"] = params["dry_run"]
                 call["pull_handles"] = params.get(
                     "pull_handles", DEFAULT_PULL_HANDLES)
@@ -6051,6 +6399,7 @@ def main():
                 call["dst_timeline_name"] = params["dst_timeline_name"]
                 call["sorting_method"] = params["sorting_method"]
                 call["preserve_track_layout"] = params["preserve_track_layout"]
+                call["expand_compounds"] = params.get("expand_compounds", True)
                 call["pull_handles"] = params.get(
                     "pull_handles", DEFAULT_PULL_HANDLES)
                 summary = run_workflow(progress=progress, **call)

@@ -20,7 +20,7 @@
 #
 """
 Batch Rename
-Version: 2.4
+Version: 2.5
 
 A comprehensive batch renaming utility for DaVinci Resolve.
 
@@ -78,7 +78,7 @@ from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap,
 # ---------------------------------------------------------------------------
 
 PREFS_KEY = "ResolveConformTools.BatchRename"
-SCRIPT_VERSION = "2.4"
+SCRIPT_VERSION = "2.5"
 MAX_UNDO = 20
 
 TAB_MEDIA_POOL = "media_pool"
@@ -875,8 +875,53 @@ def frames_to_tc(frames: int, fps: float, drop_frame: bool = False) -> str:
 # Media Pool side
 # ---------------------------------------------------------------------------
 
-def _get_clip_type(clip) -> str:
+def _read_clip_props_batch(clip) -> Optional[dict]:
+    """Read clip properties in a single IPC call (skipEmpty when supported)."""
+    if clip is None:
+        return None
+    getter = getattr(clip, "GetClipProperty", None)
+    if not callable(getter):
+        return None
+    try:
+        res = getter(None, {"skipEmpty": True})
+        if isinstance(res, dict):
+            return res
+    except TypeError:
+        pass
+    except Exception:
+        pass
+    try:
+        res = getter()
+        if isinstance(res, dict):
+            return res
+    except Exception:
+        pass
+    return None
+
+
+def _read_clip_meta_batch(clip) -> Optional[dict]:
+    """Read all metadata in a single 0-arg IPC call when supported."""
+    if clip is None:
+        return None
+    getter = getattr(clip, "GetMetadata", None)
+    if not callable(getter):
+        return None
+    try:
+        res = getter()
+        if isinstance(res, dict):
+            return res
+    except Exception:
+        pass
+    return None
+
+
+def _get_clip_type(clip, props_cache: Optional[dict] = None) -> str:
     """Return the Type string for a media pool item."""
+    if props_cache is not None:
+        val = props_cache.get("Type")
+        if val:
+            return str(val)
+        return "Unknown"
     try:
         props = clip.GetClipProperty("Type")
         if props:
@@ -894,30 +939,43 @@ def _classify_type(type_str: str) -> str:
     return "Other"
 
 
-def _read_clip_meta(clip, key: str) -> str:
+def _read_clip_meta(clip, key: str, meta_cache: Optional[dict] = None,
+                    props_cache: Optional[dict] = None) -> str:
     if clip is None:
         return ""
-    val = _call(clip, "GetMetadata", key, default="")
-    if val:
-        return str(val).strip()
+    if meta_cache is not None:
+        val = meta_cache.get(key, "")
+        if val:
+            return str(val).strip()
+    else:
+        val = _call(clip, "GetMetadata", key, default="")
+        if val:
+            return str(val).strip()
+    if props_cache is not None:
+        val = props_cache.get(key, "")
+        return str(val).strip() if val else ""
     val = _call(clip, "GetClipProperty", key, default="")
     return str(val).strip() if val else ""
 
 
 def _build_conform_tokens(mpi, *, raw_name: str = "", bin_name: str = "",
-                          tc_str: str = "") -> dict:
+                          tc_str: str = "", props_cache: Optional[dict] = None,
+                          meta_cache: Optional[dict] = None) -> dict:
     _, ext = split_extension(raw_name)
     reel = ""
     if mpi is not None:
-        reel = str(_call(mpi, "GetClipProperty", "Reel Name", default="") or "").strip()
+        if props_cache is not None:
+            reel = str(props_cache.get("Reel Name", "") or "").strip()
+        else:
+            reel = str(_call(mpi, "GetClipProperty", "Reel Name", default="") or "").strip()
     safe_tc = (tc_str or "").replace(":", "-").replace(";", "-")
     return {
         "{reel}": reel,
         "{bin}": bin_name or "",
         "{tc}": safe_tc,
-        "{scene}": _read_clip_meta(mpi, "Scene"),
-        "{shot}": _read_clip_meta(mpi, "Shot"),
-        "{take}": _read_clip_meta(mpi, "Take"),
+        "{scene}": _read_clip_meta(mpi, "Scene", meta_cache=meta_cache, props_cache=props_cache),
+        "{shot}": _read_clip_meta(mpi, "Shot", meta_cache=meta_cache, props_cache=props_cache),
+        "{take}": _read_clip_meta(mpi, "Take", meta_cache=meta_cache, props_cache=props_cache),
         "{ext}": ext,
         "{source_raw}": raw_name,
     }
@@ -933,18 +991,34 @@ def _clip_uid_key(clip) -> str:
     return f"id:{id(clip)}"
 
 
-def _clip_to_item(clip, bin_index: int = 0, bin_name: str = "") -> dict:
+def _clip_to_item(clip, bin_index: int = 0, bin_name: str = "",
+                  with_attrs: bool = True, with_tokens: bool = True) -> dict:
     """Build an item dict from a Resolve media pool clip object."""
     clip_name = clip.GetName() or ""
     media_id = _call(clip, "GetMediaId", default="") or _call(clip, "GetUniqueId", default="") or ""
-    clip_type = _get_clip_type(clip)
+    if not with_attrs and not with_tokens:
+        return {
+            "kind": TAB_MEDIA_POOL,
+            "item": clip,
+            "name": clip_name,
+            "uid": str(media_id) or clip_name,
+            "media_id": media_id,
+            "bin_index": bin_index,
+        }
+    props_cache = _read_clip_props_batch(clip)
+    meta_cache = _read_clip_meta_batch(clip) if with_tokens else None
+    clip_type = _get_clip_type(clip, props_cache=props_cache)
     start_tc = ""
-    try:
-        start_tc = clip.GetClipProperty("Start TC") or ""
-    except Exception:
-        pass
-    tokens = _build_conform_tokens(clip, raw_name=clip_name, bin_name=bin_name,
-                                   tc_str=str(start_tc))
+    if props_cache is not None:
+        start_tc = props_cache.get("Start TC", "") or ""
+    else:
+        try:
+            start_tc = clip.GetClipProperty("Start TC") or ""
+        except Exception:
+            pass
+    tokens = (_build_conform_tokens(
+        clip, raw_name=clip_name, bin_name=bin_name, tc_str=str(start_tc),
+        props_cache=props_cache, meta_cache=meta_cache) if with_tokens else {})
     info = {
         "kind": TAB_MEDIA_POOL,
         "item": clip,
@@ -957,7 +1031,8 @@ def _clip_to_item(clip, bin_index: int = 0, bin_name: str = "") -> dict:
         "bin_index": bin_index,
         "tokens": tokens,
     }
-    info.update(read_attrs(clip))
+    if with_attrs:
+        info.update(read_attrs(clip))
     return info
 
 
@@ -1028,7 +1103,8 @@ def get_selected_media_pool_items(project, include_subfolders: bool = False) -> 
     return items, True
 
 
-def get_media_pool_items(project, recursive: bool = False, from_root: bool = False) -> list:
+def get_media_pool_items(project, recursive: bool = False, from_root: bool = False,
+                         with_attrs: bool = True, with_tokens: bool = True) -> list:
     """Get all items from the current (or root) media pool folder with type info."""
     media_pool = project.GetMediaPool() if project else None
     if not media_pool:
@@ -1045,7 +1121,9 @@ def get_media_pool_items(project, recursive: bool = False, from_root: bool = Fal
             cid = _clip_uid_key(clip)
             if cid not in seen:
                 seen.add(cid)
-                items.append(_clip_to_item(clip, len(items), bin_name=bname))
+                items.append(_clip_to_item(
+                    clip, len(items), bin_name=bname,
+                    with_attrs=with_attrs, with_tokens=with_tokens))
         if recursive:
             for sub in f.GetSubFolderList() or []:
                 collect_from_folder(sub)
@@ -1157,7 +1235,7 @@ def get_timeline_items(timeline, with_attrs: bool = True,
         return []
     tl_name = _call(timeline, "GetName", default="") or ""
     items = []
-    bin_cache: dict = {}
+    mpi_cache: dict = {}
     kinds = ("video", "audio") if include_audio else ("video",)
     for kind in kinds:
         prefix = "A" if kind == "audio" else "V"
@@ -1183,16 +1261,21 @@ def get_timeline_items(timeline, with_attrs: bool = True,
                 if with_meta_tokens:
                     tc_str = frames_to_tc(start_frame, fps, drop_frame)
                     mpi_bin = ""
+                    props_cache = None
+                    meta_cache = None
                     if mpi is not None:
                         mpi_key = _clip_uid_key(mpi)
-                        if mpi_key in bin_cache:
-                            mpi_bin = bin_cache[mpi_key]
+                        if mpi_key in mpi_cache:
+                            props_cache, meta_cache, mpi_bin = mpi_cache[mpi_key]
                         else:
+                            props_cache = _read_clip_props_batch(mpi)
+                            meta_cache = _read_clip_meta_batch(mpi)
                             parent_folder = _call(mpi, "GetParentFolder")
                             mpi_bin = (_call(parent_folder, "GetName", default="") or "") if parent_folder else ""
-                            bin_cache[mpi_key] = mpi_bin
+                            mpi_cache[mpi_key] = (props_cache, meta_cache, mpi_bin)
                     tokens.update(_build_conform_tokens(
-                        mpi, raw_name=source, bin_name=mpi_bin, tc_str=tc_str))
+                        mpi, raw_name=source, bin_name=mpi_bin, tc_str=tc_str,
+                        props_cache=props_cache, meta_cache=meta_cache))
                     tokens["{track_name}"] = raw_tname or track_label
                 info = {
                     "kind": TAB_TIMELINE,
@@ -1517,7 +1600,8 @@ def execute_undo(undo_record: UndoRecord, project) -> int:
                     reverted += 1
         return reverted
     # Search the whole pool: a clip may sit in another bin by now.
-    items = get_media_pool_items(project, recursive=True, from_root=True)
+    items = get_media_pool_items(
+        project, recursive=True, from_root=True, with_attrs=False, with_tokens=False)
     reverted = 0
     for info, old_name in undo_lookup(items, undo_record.mappings):
         if rename_item(info["item"], old_name):
@@ -2776,10 +2860,14 @@ class BatchRenameDialog(QDialog):
         self.tl_timeline = tl
         self.tl_uid = _call(tl, "GetUniqueId", default="") if tl else ""
         self.tl_name = _call(tl, "GetName", default="") if tl else ""
-        self.tl_fps, self.tl_df = parse_fps_and_df(
-            _call(tl, "GetSetting", "timelineFrameRate", default=25) if tl else 25,
-            _call(tl, "GetSetting", "timelineDropFrameTimecode", default="0") if tl else "0",
-        )
+        tl_settings = _call(tl, "GetSettings") if tl else None
+        if isinstance(tl_settings, dict) and tl_settings:
+            raw_fps = tl_settings.get("timelineFrameRate", 25)
+            raw_df = tl_settings.get("timelineDropFrameTimecode", "0")
+        else:
+            raw_fps = _call(tl, "GetSetting", "timelineFrameRate", default=25) if tl else 25
+            raw_df = _call(tl, "GetSetting", "timelineDropFrameTimecode", default="0") if tl else "0"
+        self.tl_fps, self.tl_df = parse_fps_and_df(raw_fps, raw_df)
         self.tl_supported = tl is not None and timeline_rename_supported(resolve, tl)  # noqa: F821
         inc_audio = self.tl_include_audio.isChecked()
         self.tl_all = get_timeline_items(

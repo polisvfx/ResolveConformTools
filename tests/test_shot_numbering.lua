@@ -1940,6 +1940,24 @@ check("dup cloned Enable Deinterlacing", dup62:GetClipProperty("Enable Deinterla
 check("dict SetMetadata used for Shot write", dup62.setMetaDictCalls >= 1, true)
 end
 
+print("\n=== 63. Phase 2 & 3: GetCompoundClip guard, early-exit hasSetNameAPI, single-pass transitions ===")
+do
+local mp63 = NewMediaPool()
+local src63 = NewMediaPoolItem("Comp63", { props = { ["File Path"] = "/tmp/comp.mov", Type = "Video" } })
+src63.GetCompoundClip = function() return { GetName = function() return "Comp63" end } end
+local ccItem63 = NewTimelineItem(src63, 1, 0, 20)
+local tr63 = { _trackType = "video", _track = 1, GetType = function() return "transition" end, GetStart = function() return 18 end, GetEnd = function() return 22 end }
+local tl63 = NewTimeline("Phase2TL", { ccItem63, tr63 })
+local env63 = loadWith(tl63, mp63)
+local canDup, why = env63.CanDuplicateItem(ccItem63, src63, { trackIndex = 1, start = 0 }, {}, nil)
+check("CanDuplicateItem rejects compound clip via GetCompoundClip()", canDup, false)
+check("rejection reason mentions compound", tostring(why):lower():find("compound") ~= nil, true)
+local trOut = {}
+local ord = env63.GetOrderedTimelineItems(tl63, false, trOut)
+check("single-pass GetOrderedTimelineItems collects 1 clip and 1 transition",
+      #ord == 1 and trOut[1] ~= nil and #trOut[1] == 1, true)
+end
+
 print("\n" .. string.rep("=", 66))
 if failures == 0 then
     print("RESULT: PASS")

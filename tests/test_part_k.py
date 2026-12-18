@@ -956,5 +956,26 @@ check("CLIP_TYPE_FILTERS includes 'Compound' and 'Fusion'",
       ("Compound" in _cf_dict["FilterCompound"], "Fusion" in _cf_dict["FilterFusion"]),
       (True, True))
 
+# Phase 3: batch GetClipProperty skipEmpty + lightweight Media Pool undo
+class _BatchPropsMPI:
+    def __init__(self): self.calls = []
+    def GetName(self): return "ClipB.mov"
+    def GetMediaId(self): return "mp-b"
+    def GetUniqueId(self): return "mp-b"
+    def GetClipProperty(self, k=None, opts=None):
+        self.calls.append((k, opts))
+        return {"Type": "Video", "Start TC": "01:00:00:00", "Reel Name": "R02"}
+    def GetMetadata(self, k=None): return {"Scene": "7"} if k is None else ""
+_bp_mpi = _BatchPropsMPI()
+_bp_item = br._clip_to_item(_bp_mpi, bin_name="Dailies")
+check("_clip_to_item batches GetClipProperty(None, {'skipEmpty': True}) once",
+      (len(_bp_mpi.calls), _bp_mpi.calls[0], _bp_item["tokens"]["{" + "reel" + "}"], _bp_item["tokens"]["{scene}"]),
+      (1, (None, {"skipEmpty": True}), "R02", "7"))
+
+_lw_item = br._clip_to_item(_bp_mpi, with_attrs=False, with_tokens=False)
+check("_clip_to_item lightweight undo path skips extra GetClipProperty calls",
+      (len(_bp_mpi.calls), _lw_item["uid"], _lw_item["name"]),
+      (1, "mp-b", "ClipB.mov"))
+
 print(f"\n{passes} passed, {len(fails)} failed")
 sys.exit(1 if fails else 0)

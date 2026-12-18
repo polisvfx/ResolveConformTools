@@ -20,7 +20,7 @@
 """
 Find Clip in Timelines.py
 ─────────────────────────
-Version: 1.4
+Version: 1.5
 
 Searches all timelines in the current project for the selected clip and
 shows a popup listing the timelines that contain it (and every occurrence
@@ -189,6 +189,85 @@ def get_target_clip(project):
 
 # ─── Search ───────────────────────────────────────────────────────────────────
 
+def _read_timeline_fps_and_df(tl):
+    """Read (fps, drop_frame) via Timeline.GetSettings(), falling back to GetSetting()."""
+    if tl is None:
+        return None, False
+    settings_fn = getattr(tl, "GetSettings", None)
+    if callable(settings_fn):
+        try:
+            s = settings_fn()
+            if isinstance(s, dict) and s:
+                return parse_fps_and_df(
+                    s.get("timelineFrameRate"),
+                    s.get("timelineDropFrameTimecode"),
+                )
+        except Exception:
+            pass
+    try:
+        return parse_fps_and_df(
+            tl.GetSetting("timelineFrameRate"),
+            tl.GetSetting("timelineDropFrameTimecode"),
+        )
+    except Exception:
+        return None, False
+
+
+def _scan_container_for_clip(container, target_id, hits, visited_cc,
+                             outer_start=None, compound_path=None):
+    """Recursively scan a Timeline or CompoundClip for target_id (cycle-guarded)."""
+    for track_type in ("video", "audio"):
+        track_count = container.GetTrackCount(track_type) or 0
+        for t in range(1, track_count + 1):
+            items = container.GetItemListInTrack(track_type, t) or []
+            for idx, item in enumerate(items):
+                type_fn = getattr(item, "GetType", None)
+                if callable(type_fn):
+                    try:
+                        if str(type_fn() or "").lower() == "transition":
+                            continue
+                    except Exception:
+                        pass
+                item_start = outer_start if outer_start is not None else int(item.GetStart())
+                mpi = item.GetMediaPoolItem()
+                if mpi and mpi.GetUniqueId() == target_id:
+                    hit = {
+                        "track_type":  track_type,
+                        "track":       t,
+                        "index":       idx + 1,
+                        "start_frame": item_start,
+                    }
+                    if compound_path:
+                        hit["compound_path"] = list(compound_path)
+                    hits.append(hit)
+                    continue
+                cc_fn = getattr(item, "GetCompoundClip", None)
+                if callable(cc_fn):
+                    try:
+                        cc = cc_fn()
+                    except Exception:
+                        cc = None
+                    if cc is not None:
+                        cc_uid = None
+                        try:
+                            cc_uid = cc.GetUniqueId()
+                        except Exception:
+                            cc_uid = None
+                        if cc_uid and cc_uid in visited_cc:
+                            continue
+                        if cc_uid:
+                            visited_cc.add(cc_uid)
+                        try:
+                            cc_name = cc.GetName() or item.GetName() or "Compound"
+                        except Exception:
+                            cc_name = "Compound"
+                        _scan_container_for_clip(
+                            cc, target_id, hits, visited_cc,
+                            outer_start=item_start,
+                            compound_path=(list(compound_path or []) + [cc_name]),
+                        )
+
+
 def find_timelines_for_clip(project, target_id):
     """
     Returns a list of dicts:
@@ -197,10 +276,11 @@ def find_timelines_for_clip(project, target_id):
         "timeline": Timeline,
         "hits": [
             {
-              "track_type":  "video" | "audio",
-              "track":       int,
-              "index":       int,   # 1-based item index on the track
-              "start_frame": int,   # absolute timeline frame
+              "track_type":    "video" | "audio",
+              "track":         int,
+              "index":         int,   # 1-based item index on the track
+              "start_frame":   int,   # absolute timeline frame (outer compound if nested)
+              "compound_path": list[str],  # optional
             }, ...
         ]
       }
@@ -215,20 +295,7 @@ def find_timelines_for_clip(project, target_id):
         if tl is None:
             continue
         hits = []
-
-        for track_type in ("video", "audio"):
-            track_count = tl.GetTrackCount(track_type) or 0
-            for t in range(1, track_count + 1):
-                items = tl.GetItemListInTrack(track_type, t) or []
-                for idx, item in enumerate(items):
-                    mpi = item.GetMediaPoolItem()
-                    if mpi and mpi.GetUniqueId() == target_id:
-                        hits.append({
-                            "track_type":  track_type,
-                            "track":       t,
-                            "index":       idx + 1,
-                            "start_frame": int(item.GetStart()),
-                        })
+        _scan_container_for_clip(tl, target_id, hits, set())
 
         if hits:
             hits.sort(key=lambda h: (
@@ -321,7 +388,11 @@ def _hit_label(hit, fps, df):
     prefix = "V" if hit["track_type"] == "video" else "A"
     tc = frames_to_timecode(hit["start_frame"], fps, df)
     loc = tc if tc else f"frame {hit['start_frame']}"
-    return f"{prefix}{hit['track']}  {loc}"
+    label = f"{prefix}{hit['track']}  {loc}"
+    cp = hit.get("compound_path")
+    if cp:
+        label += f"  (in Compound: {' > '.join(cp)})"
+    return label
 
 
 def show_popup(project, clip_name, source_label, results):
@@ -436,13 +507,7 @@ def show_popup(project, clip_name, source_label, results):
         row_targets = {}
         for idx, r in enumerate(results):
             tl = r["timeline"]
-            try:
-                fps, df = parse_fps_and_df(
-                    tl.GetSetting("timelineFrameRate"),
-                    tl.GetSetting("timelineDropFrameTimecode"),
-                )
-            except Exception:
-                fps, df = None, False
+            fps, df = _read_timeline_fps_and_df(tl)
 
             hits = r["hits"]
             tags = ("alt",) if idx % 2 == 0 else ()
@@ -497,10 +562,7 @@ def show_popup(project, clip_name, source_label, results):
 
             try:
                 if fps is None:
-                    fps, df = parse_fps_and_df(
-                        tl.GetSetting("timelineFrameRate"),
-                        tl.GetSetting("timelineDropFrameTimecode"),
-                    )
+                    fps, df = _read_timeline_fps_and_df(tl)
                 tc = frames_to_timecode(hit["start_frame"], fps, df)
                 if tc:
                     tl.SetCurrentTimecode(tc)

@@ -41,7 +41,7 @@ WANTED = [
     "build_manifest", "encode_manifest", "decode_manifest",
     "normalise_source_range", "parse_scale_value", "plan_lines", "_call",
     "item_uid", "_item_speed_pct", "_transition_handles_for_track",
-    "_collect_raw_clips", "_apply_rule_to_records", "collect_plates",
+    "_read_tl_settings", "_collect_raw_clips", "_apply_rule_to_records", "collect_plates",
     "get_or_create_bin", "timeline_markers", "first_free_frame",
     "read_manifest", "write_manifest", "list_timelines",
     "find_render_timelines", "placed_source_range", "_with_linked",
@@ -928,6 +928,35 @@ check("queue_timeline omits RenderAtSourceResolution (21.2.2.9 scaling regressio
       "RenderAtSourceResolution" not in _captured_rs, True)
 check("queue_timeline forwards PixelAspectRatio when par_mode=='preserve'",
       _captured_rs.get("PixelAspectRatio"), "cinemascope")
+
+# Phase 2 & 3: generator skip, Expand Compound Clips, batch SetSettings
+print("\nPhase 2 & 3: generator skip, compound expansion, batch SetSettings")
+_gen_it = Item(uhd, 0, 10, 500)
+_gen_it.GetType = lambda: "generator"
+_inner_clip = Item(dci, 0, 19, 100)
+class _RSPCC:
+    def GetUniqueId(self): return "cc-rsp"
+    def GetStartFrame(self): return 100
+    def GetTrackCount(self, tt): return 1 if tt == "video" else 0
+    def GetIsTrackEnabled(self, tt, idx): return True
+    def GetItemListInTrack(self, tt, idx): return [_inner_clip]
+_cc_it = Item(None, 0, 15, 1000)
+_cc_it.GetCompoundClip = lambda: _RSPCC()
+_cc_tl = TL([[_gen_it, _cc_it]])
+_cc_plates, _, _ = cp(_cc_tl, mode="height", value=1080, allow_upscale=False, expand_compounds=True)
+check("generator skipped and CompoundClip expanded to inner clip clipped to outer range",
+      (len(_cc_plates), _cc_plates[0]["name"], _cc_plates[0]["start"], _cc_plates[0]["end"]),
+      (1, "dci", 0, 14))
+
+_batch_sets = []
+class _BatchSetTL(TL):
+    def GetSettings(self): return dict(self.settings)
+    def SetSettings(self, d): _batch_sets.append(dict(d)); self.settings.update(d); return True
+_btl = _BatchSetTL([])
+ns["configure_timeline"](_btl, 1920, 1080, "25")
+check("configure_timeline applies settings in one SetSettings batch",
+      (len(_batch_sets), _batch_sets[0].get("timelineResolutionWidth"), _batch_sets[0].get("useCustomSettings")),
+      (1, "1920", "1"))
 
 # ---------------------------------------------------------------------------
 

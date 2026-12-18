@@ -19,10 +19,10 @@
 --
 --[[
 Copy Timeline Settings
-Version: 1.2
+Version: 1.3
 ]]
 
-local SCRIPT_VERSION = "1.2"
+local SCRIPT_VERSION = "1.3"
 
 local function safeGetUid(obj)
     local uid = nil
@@ -88,8 +88,10 @@ local function collectFolderTimelines(folder, includeSubfolders, out, seenKeys, 
     if includeSubfolders then
         local subs = folder:GetSubFolderList()
         if type(subs) == "table" then
-            for _, sub in pairs(subs) do
-                collectFolderTimelines(sub, true, out, seenKeys, byUid, byName, depth + 1)
+            for k, sub in pairs(subs) do
+                if k ~= "__flags" and (type(sub) == "userdata" or type(sub) == "table") then
+                    collectFolderTimelines(sub, true, out, seenKeys, byUid, byName, depth + 1)
+                end
             end
         end
     end
@@ -130,13 +132,41 @@ local function collectSelectedTimelines(mediaPool, out, seenKeys, byUid, byName)
     end
 end
 
-local function copyAllSettings(sourceTimeline, targetTimeline)
-    local sourceSettings = sourceTimeline:GetSetting()
+local function readTimelineSettings(tl)
+    local res = nil
+    pcall(function()
+        if tl.GetSettings ~= nil then res = tl:GetSettings() end
+    end)
+    if type(res) == "table" then return res end
+    pcall(function() res = tl:GetSetting() end)
+    return res
+end
+
+local function hasOutputBlankingAPI(tl)
+    if tl == nil then return false end
+    local okGet, hasGet = pcall(function() return tl.GetOutputBlanking ~= nil end)
+    local okSet, hasSet = pcall(function() return tl.SetOutputBlanking ~= nil end)
+    return okGet and hasGet and okSet and hasSet
+end
+
+local function tablesEqual(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then return a == b end
+    for k, v in pairs(a) do
+        if k ~= "__flags" and b[k] ~= v then return false end
+    end
+    for k, v in pairs(b) do
+        if k ~= "__flags" and a[k] ~= v then return false end
+    end
+    return true
+end
+
+local function copyAllSettings(sourceTimeline, targetTimeline, includeBlanking)
+    local sourceSettings = readTimelineSettings(sourceTimeline)
     if type(sourceSettings) ~= "table" then
         print("  ERROR: Could not read settings from source timeline.")
         return 0, 0, 0
     end
-    local targetSettings = targetTimeline:GetSetting()
+    local targetSettings = readTimelineSettings(targetTimeline)
     if type(targetSettings) ~= "table" then
         targetSettings = {}
     end
@@ -149,7 +179,16 @@ local function copyAllSettings(sourceTimeline, targetTimeline)
     local customVal = sourceSettings["useCustomSettings"]
     if customVal ~= nil then
         if targetSettings["useCustomSettings"] ~= customVal then
-            if targetTimeline:SetSetting("useCustomSettings", customVal) then
+            local okCustom = false
+            pcall(function()
+                if targetTimeline.SetSettings ~= nil then
+                    okCustom = targetTimeline:SetSettings({ useCustomSettings = customVal }) == true
+                end
+            end)
+            if not okCustom then
+                pcall(function() okCustom = targetTimeline:SetSetting("useCustomSettings", customVal) == true end)
+            end
+            if okCustom then
                 applied = applied + 1
             else
                 table.insert(failedKeys, "useCustomSettings")
@@ -160,39 +199,75 @@ local function copyAllSettings(sourceTimeline, targetTimeline)
     end
 
     local pending = {}
+    local diffTable = {}
     for k, v in pairs(sourceSettings) do
-        if k ~= "useCustomSettings" then
+        if k ~= "useCustomSettings" and k ~= "__flags" then
             if targetSettings[k] == v then
                 matching = matching + 1
             else
                 table.insert(pending, { key = k, value = v })
+                diffTable[k] = v
             end
         end
     end
     table.sort(pending, function(a, b) return tostring(a.key) < tostring(b.key) end)
 
-    local retry = {}
-    for _, entry in ipairs(pending) do
-        local ok = targetTimeline:SetSetting(entry.key, entry.value)
-        if ok then
-            applied = applied + 1
-        else
-            table.insert(retry, entry)
+    local batchApplied = false
+    if #pending > 0 then
+        local okBatch, batchRes = pcall(function()
+            if targetTimeline.SetSettings ~= nil then
+                return targetTimeline:SetSettings(diffTable)
+            end
+            return false
+        end)
+        if okBatch and batchRes == true then
+            batchApplied = true
+            applied = applied + #pending
         end
     end
 
-    -- Single retry only for settings that returned false (order dependency).
-    local afterPass = targetTimeline:GetSetting()
-    if type(afterPass) ~= "table" then
-        afterPass = {}
+    if not batchApplied then
+        local retry = {}
+        for _, entry in ipairs(pending) do
+            local ok = targetTimeline:SetSetting(entry.key, entry.value)
+            if ok then
+                applied = applied + 1
+            else
+                table.insert(retry, entry)
+            end
+        end
+
+        -- Single retry only for settings that returned false (order dependency).
+        local afterPass = readTimelineSettings(targetTimeline)
+        if type(afterPass) ~= "table" then
+            afterPass = {}
+        end
+        for _, entry in ipairs(retry) do
+            if afterPass[entry.key] == entry.value then
+                applied = applied + 1
+            elseif targetTimeline:SetSetting(entry.key, entry.value) then
+                applied = applied + 1
+            else
+                table.insert(failedKeys, tostring(entry.key))
+            end
+        end
     end
-    for _, entry in ipairs(retry) do
-        if afterPass[entry.key] == entry.value then
-            applied = applied + 1
-        elseif targetTimeline:SetSetting(entry.key, entry.value) then
-            applied = applied + 1
-        else
-            table.insert(failedKeys, tostring(entry.key))
+
+    -- Optional output blanking copy (Resolve 21+)
+    if includeBlanking and hasOutputBlankingAPI(sourceTimeline) and hasOutputBlankingAPI(targetTimeline) then
+        local okS, srcBlank = pcall(function() return sourceTimeline:GetOutputBlanking() end)
+        local okT, tgtBlank = pcall(function() return targetTimeline:GetOutputBlanking() end)
+        if okS and type(srcBlank) == "table" and next(srcBlank) ~= nil then
+            if okT and tablesEqual(srcBlank, tgtBlank) then
+                matching = matching + 1
+            else
+                local okSet, resSet = pcall(function() return targetTimeline:SetOutputBlanking(srcBlank) end)
+                if okSet and resSet then
+                    applied = applied + 1
+                else
+                    table.insert(failedKeys, "outputBlanking")
+                end
+            end
         end
     end
 
@@ -308,9 +383,10 @@ local function main()
         end
     end
 
+    local canBlanking = hasOutputBlankingAPI(currentTl or entries[1].timeline)
     local ui = fuObj.UIManager
     local disp = bmd.UIDispatcher(ui)
-    local width, height = 520, 230
+    local width, height = 520, 260
 
     local win = disp:AddWindow({
         ID = "MyWin",
@@ -331,6 +407,12 @@ local function main()
                 ID = "IncludeSubfolders",
                 Text = "Include subfolders when targeting Current Bin",
                 Checked = false,
+            },
+            ui:CheckBox{
+                ID = "IncludeBlanking",
+                Text = "Include output blanking" .. (canBlanking and "" or " (requires Resolve 21+)"),
+                Checked = canBlanking,
+                Enabled = canBlanking,
             },
             ui:Label{ ID = "ScopeStatus", Text = "", WordWrap = true },
             ui:VGap(6),
@@ -421,7 +503,8 @@ local function main()
             skipped = skipped + 1
         else
             print(string.format("\nCopying settings from '%s' --> '%s'", sourceEntry.label, target.name))
-            local _, _, failed = copyAllSettings(sourceEntry.timeline, target.timeline)
+            local _, _, failed = copyAllSettings(sourceEntry.timeline, target.timeline,
+                canBlanking and itm.IncludeBlanking.Checked == true)
             updated = updated + 1
             totalFailed = totalFailed + failed
         end

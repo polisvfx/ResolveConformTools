@@ -38,6 +38,7 @@ REPO = _repo_root()
 SCRIPT = os.path.join(REPO, "Find Clip in Timelines.py")
 WANTED = ["_as_list", "get_media_pool_selection", "get_timeline_selection",
           "_earliest_media_pool_item", "get_target_clip",
+          "_scan_container_for_clip", "_read_timeline_fps_and_df", "_hit_label",
           "find_timelines_for_clip", "parse_fps_and_df", "frames_to_timecode"]
 
 
@@ -295,6 +296,53 @@ for label, got_tc, want_tc in tc_checks:
     print(f"  [{'ok  ' if ok_tc else 'FAIL'}] {label} -> {got_tc!r}")
     if not ok_tc:
         fails.append(label)
+
+print("\n--- Phase 2 & 3: CompoundClip recursion + cycle guard + GetSettings ---")
+class _CCObj:
+    def __init__(self, name, uid, tracks):
+        self._name, self._uid, self._tracks = name, uid, tracks
+    def GetName(self): return self._name
+    def GetUniqueId(self): return self._uid
+    def GetTrackCount(self, tt): return len(self._tracks) if tt == "video" else 0
+    def GetItemListInTrack(self, tt, idx): return self._tracks[idx - 1] if tt == "video" else []
+
+class _CCItemStub:
+    def __init__(self, start, cc):
+        self._start, self._cc = start, cc
+    def GetStart(self): return self._start
+    def GetName(self): return self._cc.GetName()
+    def GetType(self): return "video"
+    def GetMediaPoolItem(self): return None
+    def GetCompoundClip(self): return self._cc
+
+_inner_hit = SearchItem(target_mpi, 10)
+_cc_cycle = _CCObj("CompCycle", "cc-1", [[_inner_hit]])
+# Add self-cycle
+_cc_cycle._tracks[0].append(_CCItemStub(20, _cc_cycle))
+_tl_cc = SearchTL("NestedTL", video_tracks=[[_CCItemStub(90250, _cc_cycle)]])
+_cc_res = find_timelines_for_clip(SearchProj([_tl_cc]), "target-uid-1")
+_ok_cc = (
+    len(_cc_res) == 1
+    and len(_cc_res[0]["hits"]) == 1
+    and _cc_res[0]["hits"][0]["start_frame"] == 90250
+    and _cc_res[0]["hits"][0].get("compound_path") == ["CompCycle"]
+)
+print(f"  [{'ok  ' if _ok_cc else 'FAIL'}] CompoundClip recursion finds nested hit and stops on cycle")
+if not _ok_cc:
+    fails.append("compound clip recursion")
+_lbl = ns["_hit_label"](_cc_res[0]["hits"][0], 25.0, False)
+_ok_lbl = "in Compound: CompCycle" in _lbl
+print(f"  [{'ok  ' if _ok_lbl else 'FAIL'}] _hit_label shows compound breadcrumb -> {_lbl!r}")
+if not _ok_lbl:
+    fails.append("hit label compound path")
+
+class _SettingsTL:
+    def GetSettings(self):
+        return {"timelineFrameRate": "29.97 DF", "timelineDropFrameTimecode": "1"}
+_ok_gs = (ns["_read_timeline_fps_and_df"](_SettingsTL()) == (29.97, True))
+print(f"  [{'ok  ' if _ok_gs else 'FAIL'}] _read_timeline_fps_and_df reads GetSettings()")
+if not _ok_gs:
+    fails.append("GetSettings fps read")
 
 # ---------------------------------------------------------------------------
 # Part 2 - live smoke test
