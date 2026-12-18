@@ -76,7 +76,7 @@ from typing import Optional
 # Keep in step with the "Version:" line in the module docstring above — the repo
 # convention is that the docstring is authoritative, this is what gets recorded
 # into the manifest so an old timeline says which build last touched it.
-TOOL_VERSION = "3.4"
+TOOL_VERSION = "3.5"
 PREFS_KEY = "ResolveConformTools.GenAllClipsPRO.prefs"
 DEFAULT_PULL_HANDLES = 0
 MIN_FRAME_DIFF = 3

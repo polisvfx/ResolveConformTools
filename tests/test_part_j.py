@@ -924,8 +924,8 @@ with tempfile.TemporaryDirectory() as _td:
         now_iso="2026-01-01T00:00:00Z", par_mode="preserve", par_value="cinemascope")
     ns["queue_timeline"](_QProj(), TL([]), _qman, preset="P", base_dir=_td,
                          subfolders=False, export_audio=False)
-check("queue_timeline forces RenderAtSourceResolution=False",
-      _captured_rs.get("RenderAtSourceResolution"), False)
+check("queue_timeline omits RenderAtSourceResolution (21.2.2.9 scaling regression guard)",
+      "RenderAtSourceResolution" not in _captured_rs, True)
 check("queue_timeline forwards PixelAspectRatio when par_mode=='preserve'",
       _captured_rs.get("PixelAspectRatio"), "cinemascope")
 

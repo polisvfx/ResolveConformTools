@@ -1149,12 +1149,13 @@ def queue_timeline(project, timeline, manifest, *, preset, base_dir, subfolders,
     if not project.SetCurrentRenderMode(0):
         print("  ERROR: could not switch the Deliver page to Individual Clips")
         return None
+    # Do NOT pass RenderAtSourceResolution=False: on Resolve 21.2.2.9 it causes
+    # SetRenderSettings to ignore FormatWidth/FormatHeight and render unscaled.
     settings = {
         "SelectAllFrames": True,
         "FormatWidth": int(w),
         "FormatHeight": int(h),
         "ExportAudio": bool(export_audio),
-        "RenderAtSourceResolution": False,
     }
     if manifest.get("par_mode") == "preserve":
         par_val = str(manifest.get("par_value") or "").strip()
