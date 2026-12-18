@@ -20,7 +20,7 @@
 #
 """
 Batch Rename
-Version: 2.3
+Version: 2.4
 
 A comprehensive batch renaming utility for DaVinci Resolve.
 
@@ -78,7 +78,7 @@ from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap,
 # ---------------------------------------------------------------------------
 
 PREFS_KEY = "ResolveConformTools.BatchRename"
-SCRIPT_VERSION = "2.3"
+SCRIPT_VERSION = "2.4"
 MAX_UNDO = 20
 
 TAB_MEDIA_POOL = "media_pool"
@@ -137,8 +137,8 @@ CLIP_TYPE_FILTERS = [
     ("FilterVideo",     "Video",          {"Video", "Video + Audio"}),
     ("FilterAudio",     "Audio",          {"Audio"}),
     ("FilterStill",     "Still / Image",  {"Still"}),
-    ("FilterCompound",  "Compound Clip",  {"Compound Clip"}),
-    ("FilterFusion",    "Fusion Comp",    {"Fusion Composition", "Fusion Comp"}),
+    ("FilterCompound",  "Compound Clip",  {"Compound Clip", "Compound"}),
+    ("FilterFusion",    "Fusion Comp",    {"Fusion Composition", "Fusion Comp", "Fusion"}),
     ("FilterGenerator", "Generator",      {"Generator"}),
 ]
 
@@ -1001,7 +1001,9 @@ def get_selected_media_pool_items(project, include_subfolders: bool = False) -> 
         cid = _clip_uid_key(c)
         if cid not in seen:
             seen.add(cid)
-            items.append(_clip_to_item(c, len(items), bin_name=cur_bin_name))
+            parent_folder = _call(c, "GetParentFolder")
+            c_bin = (_call(parent_folder, "GetName", default="") or "") if parent_folder else cur_bin_name
+            items.append(_clip_to_item(c, len(items), bin_name=c_bin or cur_bin_name))
 
     def walk_bin(folder):
         bkey = (_call(folder, "GetUniqueId", default="")
@@ -1155,6 +1157,7 @@ def get_timeline_items(timeline, with_attrs: bool = True,
         return []
     tl_name = _call(timeline, "GetName", default="") or ""
     items = []
+    bin_cache: dict = {}
     kinds = ("video", "audio") if include_audio else ("video",)
     for kind in kinds:
         prefix = "A" if kind == "audio" else "V"
@@ -1165,7 +1168,8 @@ def get_timeline_items(timeline, with_attrs: bool = True,
             raw_tname = _call(timeline, "GetTrackName", kind, track, default="") or ""
             track_label = f"{prefix}{track}"
             for item in _call(timeline, "GetItemListInTrack", kind, track, default=[]) or []:
-                if str(_call(item, "GetType", default="") or "").lower() == "transition":
+                item_type = str(_call(item, "GetType", default="") or "").lower()
+                if item_type == "transition":
                     continue
                 mpi = _call(item, "GetMediaPoolItem")
                 source = (_call(mpi, "GetName", default="") or "") if mpi else ""
@@ -1178,8 +1182,17 @@ def get_timeline_items(timeline, with_attrs: bool = True,
                 }
                 if with_meta_tokens:
                     tc_str = frames_to_tc(start_frame, fps, drop_frame)
+                    mpi_bin = ""
+                    if mpi is not None:
+                        mpi_key = _clip_uid_key(mpi)
+                        if mpi_key in bin_cache:
+                            mpi_bin = bin_cache[mpi_key]
+                        else:
+                            parent_folder = _call(mpi, "GetParentFolder")
+                            mpi_bin = (_call(parent_folder, "GetName", default="") or "") if parent_folder else ""
+                            bin_cache[mpi_key] = mpi_bin
                     tokens.update(_build_conform_tokens(
-                        mpi, raw_name=source, bin_name="", tc_str=tc_str))
+                        mpi, raw_name=source, bin_name=mpi_bin, tc_str=tc_str))
                     tokens["{track_name}"] = raw_tname or track_label
                 info = {
                     "kind": TAB_TIMELINE,
@@ -1192,7 +1205,7 @@ def get_timeline_items(timeline, with_attrs: bool = True,
                     "start": start_frame,
                     "source_name": source,
                     "type_label": track_label,
-                    "has_media": mpi is not None,
+                    "has_media": (mpi is not None) and (item_type != "generator"),
                     "enabled": bool(track_on and clip_on),
                     "track_locked": track_locked,
                     "tokens": tokens,
@@ -1387,6 +1400,9 @@ def find_timeline_by_uid(project, uid: str):
     """The project's timeline with this unique id, or None."""
     if not uid or project is None:
         return None
+    direct = _call(project, "GetTimelineFromUniqueId", uid)
+    if direct is not None:
+        return direct
     current = _call(project, "GetCurrentTimeline")
     if current is not None and _call(current, "GetUniqueId", default="") == uid:
         return current
@@ -1473,10 +1489,35 @@ def execute_undo(undo_record: UndoRecord, project) -> int:
         if tl is None:
             print(f"Undo: timeline '{undo_record.timeline_name}' no longer exists.")
             return 0
-        items = get_timeline_items(tl, with_attrs=False)
-    else:
-        # Search the whole pool: a clip may sit in another bin by now.
-        items = get_media_pool_items(project, recursive=True, from_root=True)
+        reverted = 0
+        remaining_mappings = []
+        uid_getter = getattr(tl, "GetItemsByUniqueIds", None)
+        uid_mappings = [m for m in undo_record.mappings if str(m[0]).startswith("uid:")]
+        non_uid_mappings = [m for m in undo_record.mappings if not str(m[0]).startswith("uid:")]
+        if callable(uid_getter) and uid_mappings:
+            raw_uids = [str(m[0])[4:] for m in uid_mappings]
+            try:
+                found_items = uid_getter(raw_uids) or []
+            except Exception:
+                found_items = []
+            for idx, m in enumerate(uid_mappings):
+                item = found_items[idx] if idx < len(found_items) else None
+                if item is not None:
+                    if rename_item(item, m[1]):
+                        reverted += 1
+                else:
+                    remaining_mappings.append(m)
+        else:
+            remaining_mappings.extend(uid_mappings)
+        remaining_mappings.extend(non_uid_mappings)
+        if remaining_mappings:
+            items = get_timeline_items(tl, with_attrs=False, include_audio=True)
+            for info, old_name in undo_lookup(items, remaining_mappings):
+                if rename_item(info["item"], old_name):
+                    reverted += 1
+        return reverted
+    # Search the whole pool: a clip may sit in another bin by now.
+    items = get_media_pool_items(project, recursive=True, from_root=True)
     reverted = 0
     for info, old_name in undo_lookup(items, undo_record.mappings):
         if rename_item(info["item"], old_name):

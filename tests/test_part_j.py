@@ -879,6 +879,56 @@ check("_manifest_matches_run false when value changes",
 check("_manifest_matches_run false when export_audio changes",
       ns["_manifest_matches_run"](man, "u1", [1, 2, 3, 4], dict(base_opts, export_audio=True)), False)
 
+# Phase 1: tail handle clamping via Start+Frames, RenderAtSourceResolution=False, PixelAspectRatio
+print("\nPhase 1: Frames tail clamping & RenderSettings safety")
+class _FramesMPI(MPI):
+    def __init__(self, name, start, frames, res="3840x2160", par="Cinemascope"):
+        super().__init__(name, res)
+        self._start = start
+        self._frames = frames
+        self._par = par
+    def GetClipProperty(self, key):
+        if key == "Start":
+            return str(self._start)
+        if key == "Frames":
+            return str(self._frames)
+        if key == "End":
+            raise AssertionError("should not query nonexistent End property")
+        if key == "PAR":
+            return self._par
+        return super().GetClipProperty(key)
+
+_fmpi = _FramesMPI("tail", 100, 50)  # valid range 100..149
+_fit = Item(_fmpi, 100, 145, 1000)
+_ftl = TL([[_fit]])
+_fplates, _, _ = cp(_ftl, mode="height", value=1080, allow_upscale=False, handles=12)
+check("tail handle clamped using Start+Frames (100+50-1=149)",
+      (_fplates[0]["start"], _fplates[0]["end"]), (100, 149))
+
+_captured_rs = {}
+class _QProj:
+    def SetCurrentTimeline(self, _tl): return True
+    def LoadRenderPreset(self, _p): return True
+    def SetCurrentRenderMode(self, _m): return True
+    def SetRenderSettings(self, s):
+        _captured_rs.clear()
+        _captured_rs.update(s)
+        return True
+    def AddRenderJob(self): return "job-1"
+    def GetRenderJobList(self): return [{"JobId": "job-1", "FormatWidth": 1920, "FormatHeight": 804}]
+
+with tempfile.TemporaryDirectory() as _td:
+    _qman = ns["build_manifest"](
+        base_name="P", width=1920, height=804, mode="height", value=804,
+        allow_upscale=False, source_name="S", source_uid="u", clip_count=1,
+        now_iso="2026-01-01T00:00:00Z", par_mode="preserve", par_value="cinemascope")
+    ns["queue_timeline"](_QProj(), TL([]), _qman, preset="P", base_dir=_td,
+                         subfolders=False, export_audio=False)
+check("queue_timeline forces RenderAtSourceResolution=False",
+      _captured_rs.get("RenderAtSourceResolution"), False)
+check("queue_timeline forwards PixelAspectRatio when par_mode=='preserve'",
+      _captured_rs.get("PixelAspectRatio"), "cinemascope")
+
 # ---------------------------------------------------------------------------
 
 print("")

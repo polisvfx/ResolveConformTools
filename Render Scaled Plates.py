@@ -20,7 +20,7 @@
 """
 Render Scaled Plates.py
 ───────────────────────
-Version: 1.1
+Version: 1.2
 
 Queues every active plate of the current timeline for rendering at a reduced
 resolution, in Individual Clips mode (or builds the render timelines without
@@ -49,7 +49,7 @@ import sys
 from datetime import datetime, timezone
 
 TOOL_NAME = "Render Scaled Plates"
-TOOL_VERSION = "1.1"
+TOOL_VERSION = "1.2"
 
 MANIFEST_KEY = "RCT_RenderScaledPlates"
 MANIFEST_MARKER_NAME = "Render Scaled Plates"
@@ -706,8 +706,9 @@ def _collect_raw_clips(timeline, *, scope="selection",
             except (TypeError, ValueError):
                 media_start = 0
             try:
-                m_end_raw = _call(mpi, "GetClipProperty", "End")
-                media_end = int(m_end_raw) if m_end_raw not in (None, "") else None
+                frames_raw = _call(mpi, "GetClipProperty", "Frames")
+                frames_cnt = int(frames_raw) if frames_raw not in (None, "") else 0
+                media_end = (media_start + frames_cnt - 1) if frames_cnt > 0 else None
             except (TypeError, ValueError):
                 media_end = None
             try:
@@ -1153,7 +1154,12 @@ def queue_timeline(project, timeline, manifest, *, preset, base_dir, subfolders,
         "FormatWidth": int(w),
         "FormatHeight": int(h),
         "ExportAudio": bool(export_audio),
+        "RenderAtSourceResolution": False,
     }
+    if manifest.get("par_mode") == "preserve":
+        par_val = str(manifest.get("par_value") or "").strip()
+        if par_val and par_val.lower() != "square":
+            settings["PixelAspectRatio"] = par_val
     if disable_burnin:
         settings["DataBurnIn"] = "None"
     target = target_dir_for(base_dir, w, h, subfolders)
