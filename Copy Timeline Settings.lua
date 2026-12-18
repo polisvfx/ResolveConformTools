@@ -88,8 +88,10 @@ local function collectFolderTimelines(folder, includeSubfolders, out, seenKeys, 
     if includeSubfolders then
         local subs = folder:GetSubFolderList()
         if type(subs) == "table" then
-            for _, sub in pairs(subs) do
-                collectFolderTimelines(sub, true, out, seenKeys, byUid, byName, depth + 1)
+            for k, sub in pairs(subs) do
+                if k ~= "__flags" and (type(sub) == "userdata" or type(sub) == "table") then
+                    collectFolderTimelines(sub, true, out, seenKeys, byUid, byName, depth + 1)
+                end
             end
         end
     end
@@ -150,10 +152,10 @@ end
 local function tablesEqual(a, b)
     if type(a) ~= "table" or type(b) ~= "table" then return a == b end
     for k, v in pairs(a) do
-        if b[k] ~= v then return false end
+        if k ~= "__flags" and b[k] ~= v then return false end
     end
     for k, v in pairs(b) do
-        if a[k] ~= v then return false end
+        if k ~= "__flags" and a[k] ~= v then return false end
     end
     return true
 end
@@ -199,7 +201,7 @@ local function copyAllSettings(sourceTimeline, targetTimeline, includeBlanking)
     local pending = {}
     local diffTable = {}
     for k, v in pairs(sourceSettings) do
-        if k ~= "useCustomSettings" then
+        if k ~= "useCustomSettings" and k ~= "__flags" then
             if targetSettings[k] == v then
                 matching = matching + 1
             else

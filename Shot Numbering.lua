@@ -146,8 +146,8 @@ function GetTimelineSelection(tl)
     local ok = pcall(function()
         local sel = tl:GetSelectedClips()
         if type(sel) == "table" then
-            for _, item in pairs(sel) do
-                if item then table.insert(items, item) end
+            for k, item in pairs(sel) do
+                if k ~= "__flags" and (type(item) == "userdata" or type(item) == "table") then table.insert(items, item) end
             end
         end
     end)
@@ -853,8 +853,8 @@ local function buildFolderCache(mp, cache, folder, depth)
     local clips = nil
     pcall(function() clips = folder:GetClipList() end)
     if type(clips) == "table" then
-        for _, clip in pairs(clips) do
-            if clip ~= nil then
+        for k, clip in pairs(clips) do
+            if k ~= "__flags" and (type(clip) == "userdata" or type(clip) == "table") then
                 local k = MediaPoolItemKey(clip)
                 if k then cache[k] = folder end
             end
@@ -863,8 +863,10 @@ local function buildFolderCache(mp, cache, folder, depth)
     local subs = nil
     pcall(function() subs = folder:GetSubFolderList() end)
     if type(subs) == "table" then
-        for _, sub in pairs(subs) do
-            buildFolderCache(mp, cache, sub, depth + 1)
+        for k, sub in pairs(subs) do
+            if k ~= "__flags" and (type(sub) == "userdata" or type(sub) == "table") then
+                buildFolderCache(mp, cache, sub, depth + 1)
+            end
         end
     end
 end
@@ -910,11 +912,13 @@ function FindOrCreateSubFolder(mp, baseFolder, name)
     local subs = nil
     pcall(function() subs = baseFolder:GetSubFolderList() end)
     if type(subs) == "table" then
-        for _, sub in pairs(subs) do
-            local subName = nil
-            pcall(function() subName = sub:GetName() end)
-            if subName == name then
-                return sub, false
+        for k, sub in pairs(subs) do
+            if k ~= "__flags" and (type(sub) == "userdata" or type(sub) == "table") then
+                local subName = nil
+                pcall(function() subName = sub:GetName() end)
+                if subName == name then
+                    return sub, false
+                end
             end
         end
     end
@@ -1195,11 +1199,13 @@ function CreateTempStagingFolder(mp)
     local subs = nil
     pcall(function() subs = root:GetSubFolderList() end)
     if type(subs) == "table" then
-        for _, sub in pairs(subs) do
-            local nm = nil
-            pcall(function() nm = sub:GetName() end)
-            if type(nm) == "string" and nm ~= "" then
-                existing[nm] = true
+        for k, sub in pairs(subs) do
+            if k ~= "__flags" and (type(sub) == "userdata" or type(sub) == "table") then
+                local nm = nil
+                pcall(function() nm = sub:GetName() end)
+                if type(nm) == "string" and nm ~= "" then
+                    existing[nm] = true
+                end
             end
         end
     end
@@ -1258,9 +1264,11 @@ function DuplicateMediaPoolItem(mp, srcMpi, opts, folderCache, srcSnapshot)
         local clips = nil
         pcall(function() clips = folder:GetClipList() end)
         if type(clips) == "table" then
-            for _, c in pairs(clips) do
-                local k = MediaPoolItemKey(c)
-                if k then keys[k] = true end
+            for k, c in pairs(clips) do
+                if k ~= "__flags" and (type(c) == "userdata" or type(c) == "table") then
+                    local ck = MediaPoolItemKey(c)
+                    if ck then keys[ck] = true end
+                end
             end
         end
         return keys
@@ -1275,10 +1283,12 @@ function DuplicateMediaPoolItem(mp, srcMpi, opts, folderCache, srcSnapshot)
             pcall(function() imported = mp:ImportMedia({ { FilePath = filePath } }) end)
         end
         if type(imported) == "table" then
-            for _, cand in pairs(imported) do
-                local k = MediaPoolItemKey(cand)
-                if k and not existingKeys[k] then
-                    return cand
+            for k, cand in pairs(imported) do
+                if k ~= "__flags" and (type(cand) == "userdata" or type(cand) == "table") then
+                    local ck = MediaPoolItemKey(cand)
+                    if ck and not existingKeys[ck] then
+                        return cand
+                    end
                 end
             end
         end
@@ -1341,20 +1351,22 @@ local function matchImportedToJobs(imported, jobs, existingKeys)
     if type(imported) ~= "table" or #jobs == 0 then return end
 
     local unclaimed = {}
-    for _, cand in pairs(imported) do
-        local k = MediaPoolItemKey(cand)
-        if k and not existingKeys[k] then
-            local fp, fn = nil, nil
-            pcall(function() fp = cand:GetClipProperty("File Path") end)
-            pcall(function() fn = cand:GetClipProperty("File Name") end)
-            local entry = {
-                item = cand,
-                key = k,
-                normPath = NormalizeFilePath(fp),
-                fileNameLower = (type(fn) == "string") and fn:lower() or "",
-                used = false,
-            }
-            table.insert(unclaimed, entry)
+    for idx, cand in pairs(imported) do
+        if idx ~= "__flags" and (type(cand) == "userdata" or type(cand) == "table") then
+            local k = MediaPoolItemKey(cand)
+            if k and not existingKeys[k] then
+                local fp, fn = nil, nil
+                pcall(function() fp = cand:GetClipProperty("File Path") end)
+                pcall(function() fn = cand:GetClipProperty("File Name") end)
+                local entry = {
+                    item = cand,
+                    key = k,
+                    normPath = NormalizeFilePath(fp),
+                    fileNameLower = (type(fn) == "string") and fn:lower() or "",
+                    used = false,
+                }
+                table.insert(unclaimed, entry)
+            end
         end
     end
 
@@ -1516,9 +1528,11 @@ function BatchDuplicateMediaPoolItems(mp, dupJobs, opts, folderCache, sourceSnap
             local stageClips = nil
             pcall(function() stageClips = stagingFolder:GetClipList() end)
             if type(stageClips) == "table" then
-                for _, c in pairs(stageClips) do
-                    local k = MediaPoolItemKey(c)
-                    if k then existingKeys[k] = true end
+                for idx, c in pairs(stageClips) do
+                    if idx ~= "__flags" and (type(c) == "userdata" or type(c) == "table") then
+                        local k = MediaPoolItemKey(c)
+                        if k then existingKeys[k] = true end
+                    end
                 end
             end
             for _, job in ipairs(waveJobs) do

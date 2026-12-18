@@ -111,8 +111,8 @@ local function getSelectedVideoItemSet(tl)
     if type(sel) ~= "table" then return {}, 0 end
     local set = {}
     local count = 0
-    for _, item in pairs(sel) do
-        if item ~= nil and not isTransitionItem(item) then
+    for k, item in pairs(sel) do
+        if k ~= "__flags" and (type(item) == "userdata" or type(item) == "table") and not isTransitionItem(item) then
             local uid = nil
             pcall(function() uid = item:GetUniqueId() end)
             if uid and uid ~= "" then
